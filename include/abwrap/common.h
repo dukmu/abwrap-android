@@ -13,6 +13,9 @@
 #define ABW_MAX_SYMLINKS 128
 #define ABW_MAX_ENV_OPS 256
 #define ABW_MAX_SYMLINK_DEPTH 40
+#define ABW_MAX_FS_OPS 256
+#define ABW_MAX_PRESERVE_FDS 64
+#define ABW_MAX_DATA_FDS 64
 
 typedef enum {
     ABW_MODE_RO = 0,

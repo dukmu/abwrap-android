@@ -39,11 +39,75 @@ static int read_proc_link(pid_t pid, const char *suffix, char out[PATH_MAX]) {
 
 static int read_tgid(pid_t tid, pid_t *tgid);
 
+/*
+ * `/proc/<tgid>/task/<tid>/...` addresses a thread of a process.
+ *
+ * The synthetic proc root only contains process IDs, but the kernel creates a
+ * `task/` directory inside them, and every per-process node is reachable again
+ * under it. Ignoring that subtree meant those paths fell through to the real
+ * host procfs, which leaked the host mount tables and the supervisor's
+ * TracerPid -- exactly the information the virtual proc view exists to hide.
+ * Resolve the tid here and continue with the same handlers (see
+ * strip_task_prefix below).
+ */
+
 static bool all_digits(const char *s, size_t n) {
     if (!n) return false;
     for (size_t i = 0; i < n; ++i) if (!isdigit((unsigned char)s[i])) return false;
     return true;
 }
+
+/* See the comment above the forward declaration. Returns 0 when there is no
+ * task/ prefix, 1 when one was stripped, or a negative errno for a malformed
+ * tid. */
+static int strip_task_prefix(pid_t target, const char *suffix,
+                             pid_t *src_pid, const char **rest) {
+    *src_pid = target;
+    *rest = suffix;
+    if (strncmp(suffix, "task/", 5) != 0) return 0;
+    const char *tid_start = suffix + 5;
+    const char *slash = strchr(tid_start, '/');
+    size_t n = slash ? (size_t)(slash - tid_start) : strlen(tid_start);
+    if (!all_digits(tid_start, n)) return -ENOENT;
+    char num[32];
+    if (n >= sizeof(num)) return -ENOENT;
+    memcpy(num, tid_start, n);
+    num[n] = '\0';
+    long v = strtol(num, NULL, 10);
+    if (v <= 0 || v > 1 << 30) return -ENOENT;
+    /* A TID only exists inside its own thread group. Without this check the
+     * folded node would address an unrelated host process, since /proc/<a>/task/<b>
+     * is never a valid kernel path (the kernel rejects it with ENOENT). */
+    pid_t owner = target, tgid = target;
+    (void)read_tgid((pid_t)v, &owner);
+    if (owner != (pid_t)v && owner != tgid) return -ENOENT;
+    *src_pid = (pid_t)v;
+    *rest = slash ? slash + 1 : "";
+    return 1;
+}
+
+/*
+ * `/proc/<tgid>/task/<tid>/...` addresses a thread of a process.
+ *
+ * The synthetic proc root only contains process IDs, but the kernel creates a
+ * `task/` directory inside them, and every per-process node is reachable again
+ * under it.  Ignoring that subtree meant those paths fell through to the real
+ * host procfs, which leaked the host mount tables and the supervisor's
+ * TracerPid -- exactly the information the virtual proc view exists to hide.
+ * Resolve the tid here and continue with the same handlers.
+ */
+
+/*
+ * `/proc/<tgid>/task/<tid>/...` addresses a thread of a process.
+ *
+ * The synthetic proc root only contains process IDs, but the kernel creates a
+ * `task/` directory inside them, and every per-process node is reachable again
+ * under it. Ignoring that subtree meant those paths fell through to the real
+ * host procfs, which leaked the host mount tables and the supervisor's
+ * TracerPid -- exactly the information the virtual proc view exists to hide.
+ * Resolve the tid here and continue with the same handlers (see
+ * strip_task_prefix below).
+ */
 
 static int parse_pid_component(const char *rel, pid_t caller,
                                abw_proc_pid_visible_fn visible, void *opaque,
@@ -69,6 +133,19 @@ static int parse_pid_component(const char *rel, pid_t caller,
     *suffix = slash ? slash + 1 : "";
     return 1;
 }
+
+/*
+ * `/proc/<tgid>/task/<tid>/...` addresses a thread of a process.
+ *
+ * The synthetic proc root only contains process IDs, but the kernel creates a
+ * `task/` directory inside them, and every per-process node is reachable again
+ * under it.  Ignoring that subtree meant those paths fell through to the real
+ * host procfs, which leaked the host mount tables and the supervisor's
+ * TracerPid -- exactly the information the virtual proc view exists to hide.
+ * Resolve the tid here and continue with the same handlers.
+ */
+static int strip_task_prefix(pid_t target, const char *suffix,
+                             pid_t *src_pid, const char **rest);
 
 static int virtual_from_host(const abw_policy_t *policy, const char *host, char out[PATH_MAX]) {
     char clean[PATH_MAX];
@@ -203,21 +280,25 @@ static int rewrite_status_stream(pid_t pid, FILE *out) {
     return rc;
 }
 
-static int generate_proc_file(const abw_policy_t *policy, pid_t pid, const char *kind,
-                              char out_path[PATH_MAX]) {
+static int generate_proc_file(const abw_policy_t *policy, pid_t pid, pid_t src_pid,
+                              const char *kind, char out_path[PATH_MAX]) {
     char dir[PATH_MAX];
     int rc = proc_internal_dir(policy, pid, dir);
     if (rc != 0) return rc;
     char final[PATH_MAX], tmp[PATH_MAX];
-    if (snprintf(final, sizeof(final), "%s/%s", dir, kind) >= (int)sizeof(final)) return -ENAMETOOLONG;
+    if (src_pid == pid)
+        rc = snprintf(final, sizeof(final), "%s/%s", dir, kind) >= (int)sizeof(final) ? -ENAMETOOLONG : 0;
+    else
+        rc = snprintf(final, sizeof(final), "%s/task-%d-%s", dir, (int)src_pid, kind) >= (int)sizeof(final) ? -ENAMETOOLONG : 0;
+    if (rc != 0) return rc;
     unsigned long seq = ++proc_generation;
     if (snprintf(tmp, sizeof(tmp), "%s/.%s.%lu.tmp", dir, kind, seq) >= (int)sizeof(tmp)) return -ENAMETOOLONG;
     int outfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (outfd < 0) return -errno;
     FILE *f = fdopen(outfd, "w");
     if (!f) { int e = errno; close(outfd); unlink(tmp); return -e; }
-    if (!strcmp(kind, "maps") || !strcmp(kind, "smaps")) rc = rewrite_maps_stream(policy, pid, kind, f);
-    else if (!strcmp(kind, "status")) rc = rewrite_status_stream(pid, f);
+    if (!strcmp(kind, "maps") || !strcmp(kind, "smaps")) rc = rewrite_maps_stream(policy, src_pid, kind, f);
+    else if (!strcmp(kind, "status")) rc = rewrite_status_stream(src_pid, f);
     else rc = generate_mount_view(policy, kind, f);
     if (fflush(f) != 0 && rc == 0) rc = -errno;
     if (fclose(f) != 0 && rc == 0) rc = -errno;
@@ -303,7 +384,7 @@ int abw_procfs_translate(const abw_policy_t *policy, pid_t caller,
          * so unrelated host PIDs are not enumerable. /proc/mounts is virtualized because
          * the host mount table would otherwise disclose backing paths. */
         if (!strcmp(rel, "mounts")) {
-            int rc = generate_proc_file(policy, caller, "mounts", host_path);
+            int rc = generate_proc_file(policy, caller, caller, "mounts", host_path);
             return rc == 0 ? 1 : rc;
         }
         if (snprintf(host_path, PATH_MAX, "/proc/%s", rel) >= PATH_MAX) return -ENAMETOOLONG;
@@ -316,17 +397,41 @@ int abw_procfs_translate(const abw_policy_t *policy, pid_t caller,
         return rc == 0 ? 1 : rc;
     }
 
+    /* Fold `/proc/<tgid>/task/<tid>/<rest>` back onto the same handlers as
+     * `<rest>`, reading from the thread rather than the process. Without this
+     * the subtree bypassed every virtualisation rule. */
+    pid_t src_pid = target;
+    {
+        pid_t folded = -1;
+        const char *rest = NULL;
+        int tr = strip_task_prefix(target, suffix, &folded, &rest);
+        if (tr < 0) return tr;
+        if (tr > 0) {
+            src_pid = folded;
+            suffix = rest;
+            if (!*suffix) {
+                if (write_intent) return -EROFS;
+                int rc = host_proc_path(src_pid, NULL, host_path);
+                if (rc != 0) return rc;
+                char tid_suffix[64];
+                snprintf(tid_suffix, sizeof(tid_suffix), "task/%d", (int)src_pid);
+                rc = host_proc_path(target, tid_suffix, host_path);
+                return rc == 0 ? 1 : rc;
+            }
+        }
+    }
+
     if (!strcmp(suffix, "maps") || !strcmp(suffix, "smaps") || !strcmp(suffix, "status") ||
         !strcmp(suffix, "mounts") || !strcmp(suffix, "mountinfo") ||
         !strcmp(suffix, "mountstats")) {
         if (write_intent) return -EROFS;
         const char *kind = !strcmp(suffix, "mountstats") ? "mountstats" : suffix;
-        int rc = generate_proc_file(policy, target, kind, host_path);
+        int rc = generate_proc_file(policy, target, src_pid, kind, host_path);
         return rc == 0 ? 1 : rc;
     }
 
     if (!strncmp(suffix, "fd/", 3))
-        return magic_fd_translate(policy, target, suffix, follow_final, write_intent, host_path, mode);
+        return magic_fd_translate(policy, src_pid, suffix, follow_final, write_intent, host_path, mode);
 
     const char *magic[] = {"root", "cwd", "exe"};
     for (size_t i = 0; i < sizeof(magic)/sizeof(magic[0]); ++i) {
@@ -335,18 +440,18 @@ int abw_procfs_translate(const abw_policy_t *policy, pid_t caller,
         const char *rest = suffix[n] == '/' ? suffix + n + 1 : "";
         if (!strcmp(magic[i], "root")) {
             if (!follow_final && !*rest) {
-                int rc = host_proc_path(target, "root", host_path);
+                int rc = host_proc_path(src_pid, "root", host_path);
                 return rc == 0 ? 1 : rc;
             }
             return resolve_virtual_target(policy, "/", rest, follow_final, write_intent, host_path, mode) == 0 ? 1 : -ENOENT;
         }
         char host_target[PATH_MAX], virt[PATH_MAX];
-        int rc = read_proc_link(target, magic[i], host_target);
+        int rc = read_proc_link(src_pid, magic[i], host_target);
         if (rc != 0) return rc;
         rc = virtual_from_host(policy, host_target, virt);
         if (rc != 0) return -ENOENT;
         if (!follow_final && !*rest) {
-            rc = host_proc_path(target, magic[i], host_path);
+            rc = host_proc_path(src_pid, magic[i], host_path);
             return rc == 0 ? 1 : rc;
         }
         rc = resolve_virtual_target(policy, virt, rest, follow_final, write_intent, host_path, mode);
@@ -355,7 +460,7 @@ int abw_procfs_translate(const abw_policy_t *policy, pid_t caller,
 
     if (!strncmp(suffix, "map_files/", 10)) {
         char link[PATH_MAX];
-        int rc = read_proc_link(target, suffix, link);
+        int rc = read_proc_link(src_pid, suffix, link);
         if (rc != 0) return rc;
         if (link[0] == '/') {
             char virt[PATH_MAX];
@@ -366,12 +471,12 @@ int abw_procfs_translate(const abw_policy_t *policy, pid_t caller,
             if (write_intent && r.mode != ABW_MODE_RW) return -EROFS;
             *mode = r.mode;
         } else if (write_intent) return -EROFS;
-        rc = host_proc_path(target, suffix, host_path);
+        rc = host_proc_path(src_pid, suffix, host_path);
         return rc == 0 ? 1 : rc;
     }
 
     if (write_intent) return -EROFS;
-    int rc = host_proc_path(target, suffix, host_path);
+    int rc = host_proc_path(src_pid, suffix, host_path);
     return rc == 0 ? 1 : rc;
 }
 
@@ -445,13 +550,26 @@ int abw_procfs_readlink(const abw_policy_t *policy, pid_t caller,
     int pr = parse_pid_component(rel, caller, visible, opaque, &target, &suffix);
     if (pr <= 0 || !*suffix) return pr < 0 ? pr : 0;
 
+    pid_t src_pid = target;
+    {
+        pid_t folded = -1;
+        const char *rest = NULL;
+        int tr = strip_task_prefix(target, suffix, &folded, &rest);
+        if (tr < 0) return tr;
+        if (tr > 0) {
+            src_pid = folded;
+            suffix = rest;
+            if (!*suffix) return 0;
+        }
+    }
+
     if (!strcmp(suffix, "root")) {
         strcpy(out, "/"); *out_len = 1; return 1;
     }
     if (!strcmp(suffix, "cwd") || !strcmp(suffix, "exe") ||
         !strncmp(suffix, "fd/", 3) || !strncmp(suffix, "map_files/", 10)) {
         char host[PATH_MAX];
-        int rc = read_proc_link(target, suffix, host);
+        int rc = read_proc_link(src_pid, suffix, host);
         if (rc != 0) return rc;
         if (host[0] == '/') {
             rc = virtual_from_host(policy, host, out);
@@ -478,4 +596,10 @@ void abw_procfs_remove_pid(const abw_policy_t *policy, pid_t pid) {
     if (!policy->proc_enabled) return;
     char p[PATH_MAX];
     if (snprintf(p, sizeof(p), "%s/%d", policy->proc_host_root, pid) < (int)sizeof(p)) (void)rmdir(p);
+    /* Generated snapshots (maps/status/mount*) live in a separate per-PID
+     * directory. They are pure derived data, so reclaim the whole subtree as
+     * soon as the last thread of the process is gone; otherwise a long session
+     * accumulates one directory per PID it ever traced. */
+    if (snprintf(p, sizeof(p), "%s/internal/procgen/%d", policy->session_root, pid) < (int)sizeof(p))
+        (void)abw_rm_rf(p);
 }

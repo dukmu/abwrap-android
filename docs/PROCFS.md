@@ -59,3 +59,17 @@ The supervisor reverse-maps host proc directory FDs back to the virtual proc nam
 - Global proc values such as CPU, memory, uptime, cgroups, and network state describe the host environment visible to the Android app; they are not resource-namespace emulations.
 - `maps/smaps/status` snapshots require the supervisor to read `/proc/<tracee>/...`. If an OEM SELinux policy blocks that even for the ptracing parent, the operation fails closed.
 - `/proc/<pid>/fd` visibility is needed for robust `*at(dirfd, ...)` and FD mutation enforcement. OEM kernels that hide it can reduce compatibility; the sandbox does not bypass that restriction.
+
+### Per-thread nodes
+
+`/proc/<pid>/task/<tid>/...` is folded onto the same handlers as the
+process-level node, reading from the thread rather than the process. It is not a
+separate passthrough: leaving it unhandled let `/proc/self/task/<tid>/mounts`,
+`mountinfo` and `status` return the host mount table and the supervisor's real
+`TracerPid`, which is exactly what the generated views exist to hide. The tid
+must belong to the requesting thread group; any other tid resolves to `ENOENT`,
+matching the kernel's own rejection of a cross-process `/proc/<a>/task/<b>`.
+
+Generated snapshots for a thread are written under the per-process directory as
+`task-<tid>-<kind>` and are removed with the rest of the process's derived state
+when its last thread exits.

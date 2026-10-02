@@ -20,6 +20,11 @@ No `LD_PRELOAD`, mount namespace, user namespace, FUSE, root permission, or copi
 
 Android ABI details live in `src/arch.c` + `src/remote.c`. On aarch64, tagged syscall pointers are canonicalized before remote-memory access, and remote I/O can fall back through `process_vm_*`, `/proc/<pid>/mem`, then ptrace word access.
 
+3.0.4 fixes a syscall-cancellation choice that made the `ptrace` backend
+unusable whenever abwrap was itself nested inside another seccomp sandbox (an
+outer filter whose default action is `SECCOMP_RET_TRAP` turned the cancellation
+sentinel into `SIGSYS`). See [CHANGELOG.md](CHANGELOG.md).
+
 3.0.3 also fixes syscall cancellation on Android arm64. At a ptrace/seccomp syscall stop, changing register `x8` alone does not reliably replace the active syscall number. abwrap now commits overridden syscall numbers through the Linux arm64 `NT_ARM_SYSTEM_CALL` regset after updating the normal register set. This matters for both emulation and enforcement: without it, a denied RO mutation could execute on the host while the tracee only saw a synthetic `EROFS`, and emulated `/proc/self/fd` `readlink` could return a virtual length over host-path bytes.
 
 Directory enumeration is always treated as a read. A read-only bind therefore remains listable when the underlying Android UID may list the source. Android host permissions remain authoritative; for example, many Termux app UIDs cannot enumerate `/`, so `--ro-bind / / -- ls /` is expected to preserve that host denial. Python on an RW bind can create `__pycache__`; Python on an RO bind can import normally but cannot mutate that bind.
@@ -35,6 +40,8 @@ Directory enumeration is always treated as a read. A read-only bind therefore re
 - Descendants remain traced across fork/clone/exec.
 - `getcwd()` and relevant `readlink()` results are translated back to virtual paths.
 - `--tmpfs`/`--dir` use private ephemeral disk-backed directories removed at exit.
+- `--file`/`--bind-data`/`--ro-bind-data` (with `--perms`), `--remount-ro`, and `--chmod` are implemented; `--args`, `--info-fd`, `--json-status-fd`, `--block-fd` and `--level-prefix` match bwrap's interface.
+- Namespace/capability/label options that have no userspace equivalent are accepted and skipped; they are reported only at debug level so a caller can share one argument vector with bwrap.
 - Inherited FDs >2 are closed unless `--preserve-fd` is used.
 - Mount APIs, `chroot`, `pivot_root`, `setns`, `unshare`, `open_by_handle_at`, `io_uring_setup`, `pidfd_getfd`, tracee `ptrace`, cross-process `process_vm_*`, and clone requests using `CLONE_UNTRACED` or namespace-creation flags are blocked to protect the supervisor/path policy.
 
@@ -46,6 +53,7 @@ Directory enumeration is always treated as a read. A read-only bind therefore re
 - `self` / `thread-self` are dynamic;
 - `root`, `cwd`, `exe`, `fd/N`, and `map_files/*` are treated as magic links and checked against the virtual filesystem policy;
 - `/proc/self/maps` and `smaps` rewrite host backing paths to virtual paths and hide unmapped ones;
+- the `/proc/<pid>/task/<tid>/` subtree is folded onto the same handlers (it is not a separate escape);
 - `mounts`, `mountinfo`, and `mountstats` are generated from the virtual bind table;
 - `status` hides the ptrace supervisor by reporting `TracerPid: 0`;
 - relative `openat()` from a proc directory FD is reverse-mapped back into virtual proc semantics;
@@ -120,6 +128,18 @@ build-termux/abwrap --android-base \
 `--android-base` exposes existing Android runtime paths (`/system`, `/apex`, `/vendor`, `/product`, `/odm`, `/dev`, `$PREFIX`), enables the virtual `/proc`, and creates an ephemeral `/tmp`.
 
 See [docs/ANDROID.md](docs/ANDROID.md) and [docs/ANDROID_REGRESSIONS.md](docs/ANDROID_REGRESSIONS.md).
+
+## Diagnostics and logging
+
+Supervisor messages never share a stream with the sandboxed program. By default
+they go to `$TMPDIR/abwrap.log` (size-rotated); `--log FILE` overrides the path
+and `--log stderr` restores the old behaviour. Levels are `error < warn < info <
+debug`; the default is `info`, `--verbose` selects `debug`, `--quiet` selects
+`error`, and `--level-prefix` adds a syslog-style `<N>` severity prefix.
+
+```bash
+build/abwrap --verbose --log /tmp/abwrap.log --ro-bind / / -- /bin/sh -c 'echo hi'
+```
 
 ## Tests
 

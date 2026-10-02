@@ -1,8 +1,10 @@
 #define _GNU_SOURCE
 #include "abwrap/tracer.h"
 #include "abwrap/arch.h"
+#include "abwrap/log.h"
 #include "abwrap/remote.h"
 #include "abwrap/procfs.h"
+#include "abwrap/syscall_table.h"
 #include "abwrap/util.h"
 
 #include <errno.h>
@@ -123,6 +125,9 @@ typedef struct trace_state {
     long pending_ret;
     bool syscall_nr_override_valid;
     long syscall_nr_override;
+    /* Set when the supervisor modified the register set, so an unchanged stop
+     * can skip the PTRACE_SETREGSET syscall entirely. */
+    bool regs_dirty;
     struct trace_state *next;
 } trace_state_t;
 
@@ -213,15 +218,51 @@ static void regs_set_nr(abw_regs_t *r, long nr) {
 #endif
 }
 
+/*
+ * Cancelling an in-flight syscall.
+ *
+ * The traditional trick is to set the syscall number to an invalid value such
+ * as -1.  That relies on an undisturbed `sys_call_table` lookup returning
+ * -ENOSYS, which is only true while nothing else has installed a seccomp
+ * filter.  abwrap is routinely nested inside another sandbox (Android app
+ * runtimes, Termux, agent frameworks) whose filter default action is
+ * SECCOMP_RET_TRAP: the kernel then turns the bogus number into SIGSYS and the
+ * tracee dies with signal 31 instead of seeing a synthetic return value.
+ *
+ * So instead of an invalid number we substitute a syscall that
+ *   - is always enabled in every seccomp policy we can meet (including
+ *     Android's app policy, where it is used by the crash handler), and
+ *   - is harmless when it actually executes on platforms without ptrace
+ *     syscall-number redirection (aarch64 without NT_ARM_SYSTEM_CALL).
+ *
+ * The observable result is still produced by forcing the return value at the
+ * syscall-exit stop, which is what callers of this helper rely on.
+ */
+#ifndef ABW_CANCEL_SYSCALL_NR
+#if defined(SYS_getpid)
+#define ABW_CANCEL_SYSCALL_NR SYS_getpid
+#else
+#define ABW_CANCEL_SYSCALL_NR 172
+#endif
+#endif
+
+static long cancel_syscall_nr(void) {
+    return (long)ABW_CANCEL_SYSCALL_NR;
+}
+
 static void regs_request_syscall_nr(trace_state_t *st, abw_regs_t *r, long nr) {
     regs_set_nr(r, nr);
     st->syscall_nr_override_valid = true;
     st->syscall_nr_override = nr;
+    st->regs_dirty = true;
 }
 
 static int regs_commit_entry(pid_t pid, const abw_regs_t *r, trace_state_t *st) {
-    int rc = regs_set(pid, r);
-    if (rc != 0) return rc;
+    if (st->regs_dirty) {
+        int rc = regs_set(pid, r);
+        if (rc != 0) return rc;
+        st->regs_dirty = false;
+    }
     if (!st->syscall_nr_override_valid) return 0;
     long nr = st->syscall_nr_override;
     st->syscall_nr_override_valid = false;
@@ -307,11 +348,22 @@ static int virtual_base_for_dirfd(pid_t pid, int dirfd, const abw_policy_t *poli
     return pr > 0 ? 0 : (pr < 0 ? pr : rc);
 }
 
+/* Resolve the tracee's pathname argument to a virtual path. When `raw_out` is
+ * given it also receives the exact bytes the kernel would see, which is what an
+ * identity rewrite must be compared against (normalising away "..", "//" or a
+ * trailing "/." changes the string and can point at a path that does not exist
+ * on the host). */
 static int remote_virtual_path(pid_t pid, uintptr_t ptr, int dirfd,
-                               const abw_policy_t *policy, char out[PATH_MAX]) {
+                               const abw_policy_t *policy, char out[PATH_MAX],
+                               char raw_out[PATH_MAX]) {
     char raw[PATH_MAX];
     int rc = abw_remote_read_string(pid, ptr, raw);
     if (rc != 0) return rc;
+    if (raw_out) {
+        size_t n = strlen(raw);
+        if (n >= PATH_MAX) return -ENAMETOOLONG;
+        memcpy(raw_out, raw, n + 1);
+    }
     if (raw[0] == '/') return abw_path_normalize(raw, out);
     char base[PATH_MAX];
     rc = virtual_base_for_dirfd(pid, dirfd, policy, base);
@@ -331,13 +383,17 @@ static int write_scratch_path(pid_t pid, abw_regs_t *regs, int arg_index, int sl
     return 0;
 }
 
+/* write_scratch_path() only changes a register through this wrapper, so keep
+ * the dirty bookkeeping next to the single call site. */
+
 static int rewrite_path(pid_t pid, abw_regs_t *regs, int arg_index, int dirfd,
                         bool follow_final, bool allow_missing_final,
                         bool require_write, bool protect_mountpoint,
                         const abw_policy_t *policy, int slot,
-                        abw_resolved_path_t *resolved_out) {
-    char vpath[PATH_MAX];
-    int rc = remote_virtual_path(pid, (uintptr_t)regs_arg(regs, arg_index), dirfd, policy, vpath);
+                        abw_resolved_path_t *resolved_out, bool *dirty) {
+    char vpath[PATH_MAX], raw_path[PATH_MAX];
+    int rc = remote_virtual_path(pid, (uintptr_t)regs_arg(regs, arg_index), dirfd, policy,
+                                 vpath, raw_path);
     if (rc != 0) return rc;
     if (protect_mountpoint && abw_policy_is_mountpoint(policy, vpath)) return -EBUSY;
     abw_resolved_path_t resolved;
@@ -357,8 +413,17 @@ static int rewrite_path(pid_t pid, abw_regs_t *regs, int arg_index, int dirfd,
         if (rc != 0) return rc;
         if (require_write && resolved.mode != ABW_MODE_RW) return -EROFS;
     }
-    rc = write_scratch_path(pid, regs, arg_index, slot, resolved.host_path);
-    if (rc != 0) return rc;
+    /* Identity mapping fast path: with a broad bind such as --ro-bind / / the
+     * rewritten host path is byte-identical to the argument for most paths, so
+     * the scratch write (and its ptrace/process_vm round trip) is pure
+     * overhead. The comparison must be against the *raw* argument, not the
+     * normalised virtual path: "/x/.." normalises to "/" but the kernel would
+     * still be handed "/x/..", which does not exist on the host. */
+    if (strcmp(resolved.host_path, raw_path) != 0) {
+        rc = write_scratch_path(pid, regs, arg_index, slot, resolved.host_path);
+        if (rc != 0) return rc;
+        if (dirty) *dirty = true;
+    }
     if (resolved_out) *resolved_out = resolved;
     return 0;
 }
@@ -367,35 +432,21 @@ static int fd_mode(pid_t pid, int fd, const abw_policy_t *policy, abw_mode_t *mo
     char host[PATH_MAX], virt[PATH_MAX];
     int rc = proc_link(pid, "fd", fd, host);
     if (rc != 0) return rc;
-    char internal[PATH_MAX];
-    if (snprintf(internal, sizeof(internal), "%s/internal", policy->session_root) < (int)sizeof(internal)) {
-        const char *suffix = NULL;
-        if (abw_path_prefix(internal, host, &suffix)) {
-            /* Ephemeral (--tmpfs/--dir) backing files live under
-             * session_root/internal/ephemeral and are legitimate RW targets
-             * for the sandboxed process (e.g. futimens/futimesat on a file
-             * created inside --tmpfs). Keep hard-blocking every other
-             * internal path (session metadata, scratch, supervisor state). */
-            char ephem[PATH_MAX];
-            const char *ephem_suffix = NULL;
-            if (snprintf(ephem, sizeof(ephem), "%s/internal/ephemeral", policy->session_root) >= (int)sizeof(ephem)
-                || !abw_path_prefix(ephem, host, &ephem_suffix)) {
-                *mode = ABW_MODE_RO;
-                return 0;
-            }
-        }
+
+    /* A proc-backed fd is read-only, with one exception: a descriptor that was
+     * deliberately reopened from an explicitly writable sandbox object keeps
+     * that object's mode. Which objects are writable -- including ephemeral
+     * --tmpfs/--dir backing and --bind-data backing -- is a policy question,
+     * answered by abw_policy_host_mode() rather than by string matching here. */
+    int pr = abw_procfs_reverse_host(policy, pid, host, traced_pid_visible, NULL, virt);
+    if (pr > 0) {
+        abw_mode_t host_mode = ABW_MODE_RO;
+        if (abw_policy_host_mode(policy, host, &host_mode) == 0) *mode = host_mode;
+        else *mode = ABW_MODE_RO;
+        return 0;
     }
-    rc = abw_policy_reverse(policy, host, virt);
-    if (rc != 0) {
-        int pr = abw_procfs_reverse_host(policy, pid, host, traced_pid_visible, NULL, virt);
-        if (pr > 0) { *mode = ABW_MODE_RO; return 0; }
-        return pr < 0 ? pr : rc;
-    }
-    abw_resolved_path_t r;
-    rc = abw_policy_resolve(policy, virt, false, false, &r);
-    if (rc != 0) return rc;
-    *mode = r.mode;
-    return 0;
+    if (pr < 0 && pr != -ENOENT) return pr;
+    return abw_policy_host_mode(policy, host, mode);
 }
 
 static bool open_write_intent(uint64_t flags) {
@@ -416,10 +467,11 @@ static bool ro_mount_allows_special_open(const char *host_path) {
 
 static int rewrite_open_path(pid_t pid, abw_regs_t *regs, int arg_index, int dirfd,
                              bool follow_final, bool allow_missing_final,
-                             uint64_t flags, const abw_policy_t *policy, int slot) {
+                             uint64_t flags, const abw_policy_t *policy, int slot,
+                             bool *dirty) {
     abw_resolved_path_t resolved;
     int rc = rewrite_path(pid, regs, arg_index, dirfd, follow_final, allow_missing_final,
-                          false, false, policy, slot, &resolved);
+                          false, false, policy, slot, &resolved, dirty);
     if (rc != 0) return rc;
     if (open_write_intent(flags) && resolved.mode != ABW_MODE_RW &&
         !ro_mount_allows_special_open(resolved.host_path))
@@ -434,84 +486,12 @@ static bool dangerous_clone_flags(uint64_t flags) {
     return (flags & denied) != 0;
 }
 
-static bool dangerous_kernel_fs_syscall(long nr) {
-#ifdef SYS_mount
-    if (nr == SYS_mount) return true;
-#endif
-#ifdef SYS_umount2
-    if (nr == SYS_umount2) return true;
-#endif
-#ifdef SYS_pivot_root
-    if (nr == SYS_pivot_root) return true;
-#endif
-#ifdef SYS_chroot
-    if (nr == SYS_chroot) return true;
-#endif
-#ifdef SYS_open_by_handle_at
-    if (nr == SYS_open_by_handle_at) return true;
-#endif
-#ifdef SYS_io_uring_setup
-    if (nr == SYS_io_uring_setup) return true;
-#endif
-#ifdef SYS_fsopen
-    if (nr == SYS_fsopen) return true;
-#endif
-#ifdef SYS_fspick
-    if (nr == SYS_fspick) return true;
-#endif
-#ifdef SYS_open_tree
-    if (nr == SYS_open_tree) return true;
-#endif
-#ifdef SYS_move_mount
-    if (nr == SYS_move_mount) return true;
-#endif
-#ifdef SYS_mount_setattr
-    if (nr == SYS_mount_setattr) return true;
-#endif
-#ifdef SYS_pidfd_getfd
-    if (nr == SYS_pidfd_getfd) return true;
-#endif
-#ifdef SYS_setns
-    if (nr == SYS_setns) return true;
-#endif
-#ifdef SYS_unshare
-    if (nr == SYS_unshare) return true;
-#endif
-#ifdef SYS_ptrace
-    if (nr == SYS_ptrace) return true;
-#endif
-#ifdef SYS_process_vm_readv
-    if (nr == SYS_process_vm_readv) return true;
-#endif
-#ifdef SYS_process_vm_writev
-    if (nr == SYS_process_vm_writev) return true;
-#endif
-#ifdef SYS_fanotify_init
-    if (nr == SYS_fanotify_init) return true;
-#endif
-#ifdef SYS_fanotify_mark
-    if (nr == SYS_fanotify_mark) return true;
-#endif
-#ifdef SYS_fsconfig
-    if (nr == SYS_fsconfig) return true;
-#endif
-#ifdef SYS_fsmount
-    if (nr == SYS_fsmount) return true;
-#endif
-#ifdef SYS_statmount
-    if (nr == SYS_statmount) return true;
-#endif
-#ifdef SYS_listmount
-    if (nr == SYS_listmount) return true;
-#endif
-    return false;
-}
-
 static int emulate_proc_readlink(pid_t pid, abw_regs_t *r, trace_state_t *st,
                                  int path_arg, int dirfd, int buf_arg, int size_arg,
                                  const abw_policy_t *policy) {
     char vpath[PATH_MAX], text[PATH_MAX];
-    int rc = remote_virtual_path(pid, (uintptr_t)regs_arg(r, path_arg), dirfd, policy, vpath);
+    int rc = remote_virtual_path(pid, (uintptr_t)regs_arg(r, path_arg), dirfd, policy,
+                                 vpath, NULL);
     if (rc != 0) return rc;
     size_t text_len = 0;
     rc = abw_procfs_readlink(policy, pid, vpath, traced_pid_visible, NULL, text, &text_len);
@@ -524,452 +504,204 @@ static int emulate_proc_readlink(pid_t pid, abw_regs_t *r, trace_state_t *st,
     st->pending_ret_valid = true;
     st->pending_ret = (long)n;
     st->post_kind = POST_NONE;
-    regs_request_syscall_nr(st, r, -1);
+    regs_request_syscall_nr(st, r, cancel_syscall_nr());
     return 1;
 }
 
-static int handle_entry(pid_t pid, abw_regs_t *r, trace_state_t *st, const abw_policy_t *policy, bool verbose) {
-    long nr = regs_nr(r);
-    int rc = 0;
-    bool recognized = true;
-
-#ifdef SYS_clone
-    if (nr == SYS_clone && dangerous_clone_flags(regs_arg(r, 0))) return -EPERM;
-#endif
-#ifdef SYS_clone3
-    if (nr == SYS_clone3) {
-        uint64_t flags = 0;
-        size_t sz = (size_t)regs_arg(r, 1);
-        if (sz < sizeof(flags)) return -EINVAL;
-        int rr = abw_remote_read(pid, (uintptr_t)regs_arg(r, 0), &flags, sizeof(flags));
-        if (rr != 0) return rr;
-        if (dangerous_clone_flags(flags)) return -EPERM;
+/* Resolve the "follow the final symlink" decision for a table row. */
+static bool row_follow_final(uint16_t path_flags, const abw_regs_t *r) {
+    uint16_t mode = path_flags & (ABW_PF_FOLLOW | ABW_PF_FOLLOW_FROM_OFLAGS |
+                                  ABW_PF_FOLLOW_FROM_AFLAGS | ABW_PF_FOLLOW_FROM_LINKFLAGS |
+                                  ABW_PF_FOLLOW_FROM_INMASK);
+    if (mode == ABW_PF_FOLLOW) return true;
+    if (mode == 0) return false;
+    int reg = abw_syscall_flags_arg(path_flags);
+    if (reg < 0 || reg > 5) return false;
+    uint64_t flags = regs_arg(r, reg);
+    switch (mode) {
+        case ABW_PF_FOLLOW_FROM_OFLAGS: return (flags & O_NOFOLLOW) == 0;
+        case ABW_PF_FOLLOW_FROM_AFLAGS: return (flags & AT_SYMLINK_NOFOLLOW) == 0;
+        case ABW_PF_FOLLOW_FROM_LINKFLAGS: return (flags & AT_SYMLINK_FOLLOW) != 0;
+        case ABW_PF_FOLLOW_FROM_INMASK: return (flags & IN_DONT_FOLLOW) == 0;
+        default: return false;
     }
-#endif
-    if (dangerous_kernel_fs_syscall(nr)) return -EPERM;
+}
 
-#ifdef SYS_open
-    if (nr == SYS_open) {
-        uint64_t flags = regs_arg(r, 1);
-        rc = rewrite_open_path(pid, r, 0, AT_FDCWD, !(flags & O_NOFOLLOW),
-                               !!(flags & O_CREAT), flags, policy, 0);
-    } else
-#endif
-#ifdef SYS_openat
-    if (nr == SYS_openat) {
-        int dirfd = (int)regs_arg(r, 0);
-        uint64_t flags = regs_arg(r, 2);
-        rc = rewrite_open_path(pid, r, 1, dirfd, !(flags & O_NOFOLLOW),
-                               !!(flags & O_CREAT), flags, policy, 0);
-    } else
-#endif
-#ifdef SYS_openat2
-    if (nr == SYS_openat2) {
-        int dirfd = (int)regs_arg(r, 0);
-        struct abw_open_how how = {0};
-        size_t sz = (size_t)regs_arg(r, 3);
-        if (sz < sizeof(uint64_t)) rc = -EINVAL;
-        else {
+/* Rewrite one path argument according to a table row. */
+static int handle_path_row(pid_t pid, abw_regs_t *r,
+                           int path_arg, int dirfd_arg, uint16_t path_flags,
+                           const abw_policy_t *policy, int slot, bool *dirty) {
+    bool follow_final = row_follow_final(path_flags, r);
+    bool allow_missing = (path_flags & ABW_PF_MISSING_OK) != 0;
+    bool require_write = (path_flags & ABW_PF_WRITE) != 0;
+    bool protect_mp = (path_flags & ABW_PF_PROTECT_MOUNTPOINT) != 0;
+    int dirfd = dirfd_arg < 0 ? AT_FDCWD : (int)regs_arg(r, dirfd_arg);
+
+    /* AT_EMPTY_PATH is only reachable from these syscalls when the pathname
+     * pointer is NULL, and that case is a capability the tracee already holds:
+     * only the fd's mode needs checking. Testing for the empty-string form
+     * would cost a tracee memory read on every newfstatat, which is hot enough
+     * for that to be measurable. */
+    if ((path_flags & ABW_PF_EMPTY_PATH) && regs_arg(r, path_arg) == 0) {
+        abw_mode_t m = ABW_MODE_RO;
+        int frc = fd_mode(pid, dirfd, policy, &m);
+        if (frc != 0) return frc;
+        if (require_write && m != ABW_MODE_RW) return -EROFS;
+        return 0;
+    }
+
+    return rewrite_path(pid, r, path_arg, dirfd, follow_final, allow_missing,
+                        require_write, protect_mp, policy, slot, NULL, dirty);
+}
+
+/* Whether a cached virtual->host mapping can be invalidated by this syscall.
+ * Only operations that can create, remove or re-point a name matter; metadata
+ * writes on an already-open fd (ftruncate/fchmod/futimens) and read-only opens
+ * cannot change how a later lookup resolves. */
+static bool row_can_change_namespace(const abw_syscall_def_t *def) {
+    if (!def) return false;
+    switch (def->action) {
+        case ABW_ACT_PATH2:
+            return true;
+        case ABW_ACT_PATH:
+            return (def->path_flags & ABW_PF_WRITE) != 0;
+        default:
+            return false;
+    }
+}
+
+static int handle_entry(pid_t pid, abw_regs_t *r, trace_state_t *st,
+                        const abw_policy_t *policy, bool verbose) {
+    long nr = regs_nr(r);
+    const abw_syscall_def_t *def = abw_syscall_lookup(nr);
+    int rc = 0;
+    /* Set when the operation demonstrably changes names in the namespace. */
+    bool namespace_changed = false;
+    /* Any register rewrite must be flushed with PTRACE_SETREGSET; an untouched
+     * register set can skip that syscall. */
+    st->regs_dirty = false;
+
+    if (!def) {
+        /* Not mediated: the seccomp filter never traps it, but the ptrace
+         * backend observes every syscall. Leave it to the kernel. */
+        return 0;
+    }
+
+    switch (def->action) {
+        case ABW_ACT_ALLOW:
+            break;
+
+        case ABW_ACT_DENY:
+            return -EPERM;
+
+        case ABW_ACT_CLONE:
+            if (dangerous_clone_flags(regs_arg(r, 0))) return -EPERM;
+            break;
+
+        case ABW_ACT_CLONE3: {
+            uint64_t flags = 0;
+            size_t sz = (size_t)regs_arg(r, 1);
+            if (sz < sizeof(flags)) return -EINVAL;
+            int rr = abw_remote_read(pid, (uintptr_t)regs_arg(r, 0), &flags, sizeof(flags));
+            if (rr != 0) return rr;
+            if (dangerous_clone_flags(flags)) return -EPERM;
+            break;
+        }
+
+        case ABW_ACT_GETCWD:
+            /* Nothing to rewrite; the result is virtualised at the exit stop. */
+            break;
+
+        case ABW_ACT_FD_WRITE:
+        case ABW_ACT_FD_CHECK: {
+            abw_mode_t m = ABW_MODE_RO;
+            rc = fd_mode(pid, (int)regs_arg(r, def->path_arg), policy, &m);
+            if (rc == 0 && def->action == ABW_ACT_FD_WRITE && m != ABW_MODE_RW) rc = -EROFS;
+            break;
+        }
+
+        case ABW_ACT_UTIMENSAT: {
+            uintptr_t pp = (uintptr_t)regs_arg(r, def->path_arg);
+            if (pp == 0) {
+                abw_mode_t m = ABW_MODE_RO;
+                rc = fd_mode(pid, (int)regs_arg(r, def->dirfd_arg), policy, &m);
+                if (rc == 0 && m != ABW_MODE_RW) rc = -EROFS;
+            } else {
+                rc = handle_path_row(pid, r, def->path_arg, def->dirfd_arg,
+                                     def->path_flags, policy, 0, &st->regs_dirty);
+            }
+            break;
+        }
+
+        case ABW_ACT_OPEN: {
+            /* open/openat: write intent and symlink-follow both come from the
+             * flags register, and the RO case must fall back to the
+             * special-endpoint exception (e.g. writable /dev/null under an RO
+             * bind) instead of a blanket EROFS. */
+            int flags_reg = abw_syscall_flags_arg(def->path_flags);
+            if (flags_reg < 0 || flags_reg > 5) return -EINVAL;
+            uint64_t flags = regs_arg(r, flags_reg);
+            int dirfd = def->dirfd_arg < 0 ? AT_FDCWD : (int)regs_arg(r, def->dirfd_arg);
+            rc = rewrite_open_path(pid, r, def->path_arg, dirfd, (flags & O_NOFOLLOW) == 0,
+                                   (flags & O_CREAT) != 0, flags, policy, 0, &st->regs_dirty);
+            /* A plain read open cannot re-point a name; O_CREAT/O_TRUNC can. */
+            namespace_changed = open_write_intent(flags);
+            break;
+        }
+
+        case ABW_ACT_PATH:
+            rc = handle_path_row(pid, r, def->path_arg, def->dirfd_arg,
+                                 def->path_flags, policy, 0, &st->regs_dirty);
+            break;
+
+        case ABW_ACT_OPENAT2: {
+            struct abw_open_how how = {0};
+            size_t sz = (size_t)regs_arg(r, 3);
+            if (sz < sizeof(uint64_t)) {
+                rc = -EINVAL;
+                break;
+            }
             size_t take = sz < sizeof(how) ? sz : sizeof(how);
             rc = abw_remote_read(pid, (uintptr_t)regs_arg(r, 2), &how, take);
-            if (rc == 0) rc = rewrite_open_path(pid, r, 1, dirfd, !(how.flags & O_NOFOLLOW),
-                                                !!(how.flags & O_CREAT), how.flags, policy, 0);
+            if (rc != 0) break;
+            int dirfd = (int)regs_arg(r, def->dirfd_arg);
+            bool follow = (how.flags & O_NOFOLLOW) == 0;
+            rc = rewrite_open_path(pid, r, def->path_arg, dirfd, follow,
+                                   (how.flags & O_CREAT) != 0, how.flags, policy, 0, &st->regs_dirty);
+            namespace_changed = open_write_intent(how.flags);
+            break;
         }
-    } else
-#endif
-#ifdef SYS_creat
-    if (nr == SYS_creat) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, true, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_stat
-    if (nr == SYS_stat) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_lstat
-    if (nr == SYS_lstat) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, false, false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_newfstatat
-    if (nr == SYS_newfstatat) {
-        int dirfd = (int)regs_arg(r, 0);
-        int flags = (int)regs_arg(r, 3);
-        uintptr_t p = (uintptr_t)regs_arg(r, 1);
-        if (p == 0 && (flags & AT_EMPTY_PATH)) rc = 0;
-        else rc = rewrite_path(pid, r, 1, dirfd, !(flags & AT_SYMLINK_NOFOLLOW), false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_statx
-    if (nr == SYS_statx) {
-        int dirfd = (int)regs_arg(r, 0);
-        int flags = (int)regs_arg(r, 2);
-        rc = rewrite_path(pid, r, 1, dirfd, !(flags & AT_SYMLINK_NOFOLLOW), false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_statfs
-    if (nr == SYS_statfs) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_access
-    if (nr == SYS_access) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_faccessat
-    if (nr == SYS_faccessat) {
-        rc = rewrite_path(pid, r, 1, (int)regs_arg(r, 0), true, false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_faccessat2
-    if (nr == SYS_faccessat2) {
-        int flags = (int)regs_arg(r, 3);
-        rc = rewrite_path(pid, r, 1, (int)regs_arg(r, 0), !(flags & AT_SYMLINK_NOFOLLOW), false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_readlink
-    if (nr == SYS_readlink) {
-        int em = emulate_proc_readlink(pid, r, st, 0, AT_FDCWD, 1, 2, policy);
-        rc = em > 0 ? 0 : (em < 0 ? em : rewrite_path(pid, r, 0, AT_FDCWD, false, false, false, false, policy, 0, NULL));
-    } else
-#endif
-#ifdef SYS_readlinkat
-    if (nr == SYS_readlinkat) {
-        int em = emulate_proc_readlink(pid, r, st, 1, (int)regs_arg(r, 0), 2, 3, policy);
-        rc = em > 0 ? 0 : (em < 0 ? em : rewrite_path(pid, r, 1, (int)regs_arg(r, 0), false, false, false, false, policy, 0, NULL));
-    } else
-#endif
-#ifdef SYS_getxattr
-    if (nr == SYS_getxattr) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_lgetxattr
-    if (nr == SYS_lgetxattr) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, false, false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_listxattr
-    if (nr == SYS_listxattr) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_llistxattr
-    if (nr == SYS_llistxattr) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, false, false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_setxattr
-    if (nr == SYS_setxattr) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_lsetxattr
-    if (nr == SYS_lsetxattr) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, false, false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_removexattr
-    if (nr == SYS_removexattr) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_lremovexattr
-    if (nr == SYS_lremovexattr) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, false, false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_inotify_add_watch
-    if (nr == SYS_inotify_add_watch) {
-        uint32_t mask = (uint32_t)regs_arg(r, 2);
-        rc = rewrite_path(pid, r, 1, AT_FDCWD, !(mask & IN_DONT_FOLLOW), false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_name_to_handle_at
-    if (nr == SYS_name_to_handle_at) {
-        int dirfd = (int)regs_arg(r, 0);
-        int flags = (int)regs_arg(r, 4);
-        char raw[PATH_MAX];
-        int rr = abw_remote_read_string(pid, (uintptr_t)regs_arg(r, 1), raw);
-        if (rr == 0 && raw[0] == '\0' && (flags & AT_EMPTY_PATH)) {
-            abw_mode_t m;
-            rc = fd_mode(pid, dirfd, policy, &m);
-        } else {
-            rc = rr != 0 ? rr : rewrite_path(pid, r, 1, dirfd, !!(flags & AT_SYMLINK_FOLLOW), false,
-                                               false, false, policy, 0, NULL);
+
+        case ABW_ACT_PATH2:
+            rc = handle_path_row(pid, r, def->path_arg, def->dirfd_arg,
+                                 def->path_flags, policy, 0, &st->regs_dirty);
+            if (rc == 0)
+                rc = handle_path_row(pid, r, def->path2_arg, def->dirfd2_arg,
+                                     def->path2_flags, policy, 1, &st->regs_dirty);
+            break;
+
+        case ABW_ACT_READLINK: {
+            int em = emulate_proc_readlink(pid, r, st, def->path_arg, def->dirfd_arg,
+                                           def->path_arg + 1, def->path_arg + 2, policy);
+            if (em > 0) rc = 0;
+            else if (em < 0) rc = em;
+            else rc = handle_path_row(pid, r, def->path_arg, def->dirfd_arg,
+                                      def->path_flags, policy, 0, &st->regs_dirty);
+            break;
         }
-    } else
-#endif
-#ifdef SYS_execve
-    if (nr == SYS_execve) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_execveat
-    if (nr == SYS_execveat) {
-        int dirfd = (int)regs_arg(r, 0);
-        int flags = (int)regs_arg(r, 4);
-        char raw[PATH_MAX];
-        int rr = abw_remote_read_string(pid, (uintptr_t)regs_arg(r, 1), raw);
-        if (rr == 0 && raw[0] == '\0' && (flags & AT_EMPTY_PATH)) {
-            abw_mode_t m;
-            rc = fd_mode(pid, dirfd, policy, &m);
-        } else {
-            rc = rewrite_path(pid, r, 1, dirfd, !(flags & AT_SYMLINK_NOFOLLOW), false, false, false, policy, 0, NULL);
-        }
-    } else
-#endif
-#ifdef SYS_chdir
-    if (nr == SYS_chdir) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, false, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_fchdir
-    if (nr == SYS_fchdir) {
-        abw_mode_t m;
-        rc = fd_mode(pid, (int)regs_arg(r, 0), policy, &m);
-    } else
-#endif
-#ifdef SYS_getcwd
-    if (nr == SYS_getcwd) {
-        rc = 0;
-    } else
-#endif
-#ifdef SYS_unlink
-    if (nr == SYS_unlink) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, false, false, true, true, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_unlinkat
-    if (nr == SYS_unlinkat) {
-        rc = rewrite_path(pid, r, 1, (int)regs_arg(r, 0), false, false, true, true, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_rmdir
-    if (nr == SYS_rmdir) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, false, false, true, true, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_mkdir
-    if (nr == SYS_mkdir) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, false, true, true, true, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_mkdirat
-    if (nr == SYS_mkdirat) {
-        rc = rewrite_path(pid, r, 1, (int)regs_arg(r, 0), false, true, true, true, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_rename
-    if (nr == SYS_rename) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, false, false, true, true, policy, 0, NULL);
-        if (rc == 0) rc = rewrite_path(pid, r, 1, AT_FDCWD, false, true, true, true, policy, 1, NULL);
-    } else
-#endif
-#ifdef SYS_renameat
-    if (nr == SYS_renameat) {
-        rc = rewrite_path(pid, r, 1, (int)regs_arg(r, 0), false, false, true, true, policy, 0, NULL);
-        if (rc == 0) rc = rewrite_path(pid, r, 3, (int)regs_arg(r, 2), false, true, true, true, policy, 1, NULL);
-    } else
-#endif
-#ifdef SYS_renameat2
-    if (nr == SYS_renameat2) {
-        rc = rewrite_path(pid, r, 1, (int)regs_arg(r, 0), false, false, true, true, policy, 0, NULL);
-        if (rc == 0) rc = rewrite_path(pid, r, 3, (int)regs_arg(r, 2), false, true, true, true, policy, 1, NULL);
-    } else
-#endif
-#ifdef SYS_link
-    if (nr == SYS_link) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, false, false, true, false, policy, 0, NULL);
-        if (rc == 0) rc = rewrite_path(pid, r, 1, AT_FDCWD, false, true, true, true, policy, 1, NULL);
-    } else
-#endif
-#ifdef SYS_linkat
-    if (nr == SYS_linkat) {
-        int flags = (int)regs_arg(r, 4);
-        rc = rewrite_path(pid, r, 1, (int)regs_arg(r, 0), !!(flags & AT_SYMLINK_FOLLOW), false, true, false, policy, 0, NULL);
-        if (rc == 0) rc = rewrite_path(pid, r, 3, (int)regs_arg(r, 2), false, true, true, true, policy, 1, NULL);
-    } else
-#endif
-#ifdef SYS_symlink
-    if (nr == SYS_symlink) {
-        rc = rewrite_path(pid, r, 1, AT_FDCWD, false, true, true, true, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_symlinkat
-    if (nr == SYS_symlinkat) {
-        rc = rewrite_path(pid, r, 2, (int)regs_arg(r, 1), false, true, true, true, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_truncate
-    if (nr == SYS_truncate) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_chmod
-    if (nr == SYS_chmod) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_fchmodat
-    if (nr == SYS_fchmodat) {
-        rc = rewrite_path(pid, r, 1, (int)regs_arg(r, 0), true, false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_fchmodat2
-    if (nr == SYS_fchmodat2) {
-        int flags = (int)regs_arg(r, 3);
-        rc = rewrite_path(pid, r, 1, (int)regs_arg(r, 0), !(flags & AT_SYMLINK_NOFOLLOW), false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_chown
-    if (nr == SYS_chown) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_lchown
-    if (nr == SYS_lchown) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, false, false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_fchownat
-    if (nr == SYS_fchownat) {
-        int flags = (int)regs_arg(r, 4);
-        rc = rewrite_path(pid, r, 1, (int)regs_arg(r, 0), !(flags & AT_SYMLINK_NOFOLLOW), false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_utime
-    if (nr == SYS_utime) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_utimes
-    if (nr == SYS_utimes) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, true, false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_futimesat
-    if (nr == SYS_futimesat) {
-        rc = rewrite_path(pid, r, 1, (int)regs_arg(r, 0), true, false, true, false, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_utimensat
-    if (nr == SYS_utimensat) {
-        uintptr_t pp = (uintptr_t)regs_arg(r, 1);
-        if (pp == 0) {
-            abw_mode_t m;
-            rc = fd_mode(pid, (int)regs_arg(r, 0), policy, &m);
-            if (rc == 0 && m != ABW_MODE_RW) rc = -EROFS;
-        } else {
-            int flags = (int)regs_arg(r, 3);
-            rc = rewrite_path(pid, r, 1, (int)regs_arg(r, 0), !(flags & AT_SYMLINK_NOFOLLOW), false, true, false, policy, 0, NULL);
-        }
-    } else
-#endif
-#ifdef SYS_mknod
-    if (nr == SYS_mknod) {
-        rc = rewrite_path(pid, r, 0, AT_FDCWD, false, true, true, true, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_mknodat
-    if (nr == SYS_mknodat) {
-        rc = rewrite_path(pid, r, 1, (int)regs_arg(r, 0), false, true, true, true, policy, 0, NULL);
-    } else
-#endif
-#ifdef SYS_ftruncate
-    if (nr == SYS_ftruncate) {
-        abw_mode_t m;
-        rc = fd_mode(pid, (int)regs_arg(r, 0), policy, &m);
-        if (rc == 0 && m != ABW_MODE_RW) rc = -EROFS;
-    } else
-#endif
-#ifdef SYS_fchmod
-    if (nr == SYS_fchmod) {
-        abw_mode_t m;
-        rc = fd_mode(pid, (int)regs_arg(r, 0), policy, &m);
-        if (rc == 0 && m != ABW_MODE_RW) rc = -EROFS;
-    } else
-#endif
-#ifdef SYS_fchown
-    if (nr == SYS_fchown) {
-        abw_mode_t m;
-        rc = fd_mode(pid, (int)regs_arg(r, 0), policy, &m);
-        if (rc == 0 && m != ABW_MODE_RW) rc = -EROFS;
-    } else
-#endif
-#ifdef SYS_fsetxattr
-    if (nr == SYS_fsetxattr) {
-        abw_mode_t m;
-        rc = fd_mode(pid, (int)regs_arg(r, 0), policy, &m);
-        if (rc == 0 && m != ABW_MODE_RW) rc = -EROFS;
-    } else
-#endif
-#ifdef SYS_fremovexattr
-    if (nr == SYS_fremovexattr) {
-        abw_mode_t m;
-        rc = fd_mode(pid, (int)regs_arg(r, 0), policy, &m);
-        if (rc == 0 && m != ABW_MODE_RW) rc = -EROFS;
-    } else
-#endif
-#ifdef SYS_fallocate
-    if (nr == SYS_fallocate) {
-        abw_mode_t m;
-        rc = fd_mode(pid, (int)regs_arg(r, 0), policy, &m);
-        if (rc == 0 && m != ABW_MODE_RW) rc = -EROFS;
-    } else
-#endif
-    {
-        recognized = false;
     }
 
-    if (recognized && verbose) {
-        if (rc == 0) abw_info(true, "pid %d syscall %ld allowed/translated", pid, nr);
-        else abw_info(true, "pid %d syscall %ld denied: %s", pid, nr, strerror(-rc));
-    }
-    return recognized ? rc : 0;
-}
+    /* A permitted mutation invalidates cached resolutions. Denied operations
+     * change nothing, so the cache survives them (the common case for read
+     * workloads that probe paths they are not allowed to write). */
+    if (rc == 0 && (namespace_changed || row_can_change_namespace(def)))
+        abw_policy_invalidate_cache();
 
-static bool syscall_needs_post(long nr) {
-#ifdef SYS_getcwd
-    if (nr == SYS_getcwd) return true;
-#endif
-#ifdef SYS_readlink
-    if (nr == SYS_readlink) return true;
-#endif
-#ifdef SYS_readlinkat
-    if (nr == SYS_readlinkat) return true;
-#endif
-    return false;
-}
-
-static void setup_postprocess(trace_state_t *st, long nr, const abw_regs_t *r) {
-    st->post_kind = POST_NONE;
-#ifdef SYS_getcwd
-    if (nr == SYS_getcwd) {
-        st->post_kind = POST_GETCWD;
-        st->post_buf = (uintptr_t)regs_arg(r, 0);
-        st->post_size = (size_t)regs_arg(r, 1);
-        return;
+    if (verbose) {
+        if (rc == 0) abw_debug("pid %d %s(%ld) allowed/translated", pid, def->name, nr);
+        else abw_debug("pid %d %s(%ld) denied: %s", pid, def->name, nr, strerror(-rc));
     }
-#endif
-#ifdef SYS_readlink
-    if (nr == SYS_readlink) {
-        st->post_kind = POST_READLINK;
-        st->post_buf = (uintptr_t)regs_arg(r, 1);
-        st->post_size = (size_t)regs_arg(r, 2);
-        return;
-    }
-#endif
-#ifdef SYS_readlinkat
-    if (nr == SYS_readlinkat) {
-        st->post_kind = POST_READLINK;
-        st->post_buf = (uintptr_t)regs_arg(r, 2);
-        st->post_size = (size_t)regs_arg(r, 3);
-        return;
-    }
-#endif
+    return rc;
 }
 
 static int finish_postprocess(pid_t pid, trace_state_t *st, abw_regs_t *r, const abw_policy_t *policy) {
@@ -1015,6 +747,35 @@ static int finish_postprocess(pid_t pid, trace_state_t *st, abw_regs_t *r, const
     return 0;
 }
 
+/* Exit-stop work is described by the table, so there is no third syscall list
+ * to keep in sync. */
+static bool syscall_needs_post(long nr) {
+    const abw_syscall_def_t *def = abw_syscall_lookup(nr);
+    return def && def->post != ABW_POST_NONE;
+}
+
+static void setup_postprocess(trace_state_t *st, long nr, const abw_regs_t *r) {
+    st->post_kind = POST_NONE;
+    const abw_syscall_def_t *def = abw_syscall_lookup(nr);
+    if (!def) return;
+    switch (def->post) {
+        case ABW_POST_GETCWD:
+            st->post_kind = POST_GETCWD;
+            st->post_buf = (uintptr_t)regs_arg(r, 0);
+            st->post_size = (size_t)regs_arg(r, 1);
+            break;
+        case ABW_POST_READLINK:
+            st->post_kind = POST_READLINK;
+            st->post_buf = (uintptr_t)regs_arg(r, def->path_arg + 1);
+            st->post_size = (size_t)regs_arg(r, def->path_arg + 2);
+            break;
+        case ABW_POST_NONE:
+        default:
+            break;
+    }
+}
+
+
 static int set_ptrace_options(pid_t pid, abw_backend_t backend) {
     long essential = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC | PTRACE_O_TRACECLONE |
                      PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK;
@@ -1022,7 +783,10 @@ static int set_ptrace_options(pid_t pid, abw_backend_t backend) {
     long opts = essential | PTRACE_O_EXITKILL;
     if (ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)opts) == 0) return 0;
     if (errno != EINVAL) return -errno;
-    /* Older Android kernels may lack EXITKILL; process-tree tracing remains essential. */
+    /* Older Android kernels may lack EXITKILL; process-tree tracing remains
+     * essential. Without EXITKILL the tracee tree no longer dies with the
+     * supervisor, so --die-with-parent must not be assumed to cover it. */
+    abw_warn("PTRACE_O_EXITKILL unavailable; tracees will not be killed if the supervisor dies");
     if (ptrace(PTRACE_SETOPTIONS, pid, 0, (void *)essential) == 0) return 0;
     return -errno;
 }
@@ -1037,7 +801,7 @@ static int deny_current_seccomp_syscall(pid_t pid, abw_regs_t *r, int err) {
     trace_state_t *st = state_get(pid, true);
     if (!st) return -ENOMEM;
     st->pending_errno = err;
-    regs_request_syscall_nr(st, r, -1); /* skip real syscall; patch errno at exit */
+    regs_request_syscall_nr(st, r, cancel_syscall_nr()); /* skip real syscall; patch errno at exit */
     int rc = regs_commit_entry(pid, r, st);
     if (rc != 0) return rc;
     if (ptrace(PTRACE_SYSCALL, pid, 0, 0) != 0) return -errno;
@@ -1047,11 +811,21 @@ static int deny_current_seccomp_syscall(pid_t pid, abw_regs_t *r, int err) {
 int abw_trace_loop(pid_t root_pid, const abw_trace_config_t *cfg) {
     int root_status = 127;
     bool root_seen_exit = false;
+    bool shutdown_sent = false;
     trace_state_t *root_state = state_get(root_pid, true);
     if (!root_state) return 125;
     if (abw_procfs_materialize_pid(cfg->policy, root_state->tgid) != 0) return 125;
 
     for (;;) {
+        if (abw_shutdown_requested()) {
+            /* A terminating signal arrived. Take the whole tracee tree down
+             * and keep reaping until the kernel reports no children, so the
+             * session tree can be removed without racing live processes. */
+            if (!shutdown_sent) {
+                shutdown_sent = true;
+                kill(root_pid, SIGKILL);
+            }
+        }
         int status = 0;
         pid_t pid = waitpid(-1, &status, __WALL);
         if (pid < 0) {
@@ -1068,6 +842,7 @@ int abw_trace_loop(pid_t root_pid, const abw_trace_config_t *cfg) {
             trace_state_t *exit_st = state_get(pid, false);
             pid_t tgid = exit_st ? exit_st->tgid : pid;
             state_remove(pid);
+            abw_remote_forget(pid);
             if (!traced_tgid_present(tgid)) abw_procfs_remove_pid(cfg->policy, tgid);
             continue;
         }
@@ -1079,6 +854,7 @@ int abw_trace_loop(pid_t root_pid, const abw_trace_config_t *cfg) {
             trace_state_t *exit_st = state_get(pid, false);
             pid_t tgid = exit_st ? exit_st->tgid : pid;
             state_remove(pid);
+            abw_remote_forget(pid);
             if (!traced_tgid_present(tgid)) abw_procfs_remove_pid(cfg->policy, tgid);
             continue;
         }
@@ -1155,7 +931,7 @@ int abw_trace_loop(pid_t root_pid, const abw_trace_config_t *cfg) {
                 if (rc < 0) {
                     st->pending_errno = -rc;
                     st->post_kind = POST_NONE;
-                    regs_request_syscall_nr(st, &r, -1);
+                    regs_request_syscall_nr(st, &r, cancel_syscall_nr());
                 } else if (!st->pending_ret_valid && syscall_needs_post(snr)) {
                     setup_postprocess(st, snr, &r);
                 }
@@ -1194,5 +970,6 @@ int abw_trace_loop(pid_t root_pid, const abw_trace_config_t *cfg) {
     }
 
     (void)root_seen_exit;
+    if (shutdown_sent) return 128 + abw_shutdown_requested();
     return root_status;
 }

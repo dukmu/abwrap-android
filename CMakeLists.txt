@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(android_bwrap VERSION 3.0.3 LANGUAGES C)
+project(android_bwrap VERSION 3.0.4 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -16,10 +16,13 @@ endif()
 
 add_library(abwrap_core STATIC
   src/arch.c
+  src/cli.c
+  src/log.c
   src/policy.c
   src/procfs.c
   src/remote.c
   src/seccomp_filter.c
+  src/syscall_table.c
   src/tracer.c
   src/util.c
 )

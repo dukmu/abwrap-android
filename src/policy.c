@@ -84,6 +84,8 @@ static int ensure_parent(const char *path) {
     return abw_mkdir_p(tmp, 0700);
 }
 
+static void policy_cleanup_hook(void *arg);
+
 int abw_policy_init(abw_policy_t *p, const char *base_tmpdir) {
     memset(p, 0, sizeof(*p));
     const char *base = NULL;
@@ -116,6 +118,9 @@ int abw_policy_init(abw_policy_t *p, const char *base_tmpdir) {
     char *r = mkdtemp(templ);
     if (!r) return -errno;
     copy_path(p->session_root, r);
+    /* From here on the session tree exists, so make sure every exit path --
+     * including fatal errors and terminating signals -- removes it. */
+    if (abw_cleanup_push(policy_cleanup_hook, p) != 0) return -E2BIG;
     if (snprintf(p->root_host, sizeof(p->root_host), "%s/rootfs", p->session_root) >= (int)sizeof(p->root_host)) return -ENAMETOOLONG;
     int rc = abw_mkdir_p(p->root_host, 0700);
     if (rc != 0) return rc;
@@ -134,7 +139,14 @@ int abw_policy_init(abw_policy_t *p, const char *base_tmpdir) {
 }
 
 void abw_policy_destroy(abw_policy_t *p) {
-    if (p && p->session_root[0]) abw_rm_rf(p->session_root);
+    if (p && p->session_root[0]) {
+        (void)abw_rm_rf(p->session_root);
+        p->session_root[0] = '\0';
+    }
+}
+
+static void policy_cleanup_hook(void *arg) {
+    abw_policy_destroy((abw_policy_t *)arg);
 }
 
 static int canonical_source(const char *src, char out[PATH_MAX]) {
@@ -161,10 +173,15 @@ int abw_policy_add_bind(abw_policy_t *p, const char *src, const char *dst, abw_m
     copy_path(rule->dst, ndst);
     rule->mode = mode;
     rule->synthetic = false;
+    rule->is_file = false;
     return 0;
 }
 
 int abw_policy_add_ephemeral(abw_policy_t *p, const char *dst, const char *kind) {
+    return abw_policy_add_ephemeral_ex(p, dst, kind, 0);
+}
+
+int abw_policy_add_ephemeral_ex(abw_policy_t *p, const char *dst, const char *kind, unsigned perms) {
     (void)kind;
     if (p->rule_count >= ABW_MAX_RULES) return -E2BIG;
     char ndst[PATH_MAX];
@@ -175,12 +192,98 @@ int abw_policy_add_ephemeral(abw_policy_t *p, const char *dst, const char *kind)
     if (snprintf(host, sizeof(host), "%s/internal/ephemeral/%zu", p->session_root, p->rule_count) >= (int)sizeof(host)) return -ENAMETOOLONG;
     rc = abw_mkdir_p(host, 0700);
     if (rc != 0) return rc;
+    if (perms) {
+        if (chmod(host, perms & 07777) != 0) return -errno;
+    }
     abw_rule_t *rule = &p->rules[p->rule_count++];
     copy_path(rule->src, host);
     copy_path(rule->dst, ndst);
     rule->mode = ABW_MODE_RW;
     rule->synthetic = true;
+    rule->is_file = false;
     return 0;
+}
+
+int abw_policy_chmod(abw_policy_t *p, const char *dst, unsigned perms) {
+    abw_policy_invalidate_cache();
+    char ndst[PATH_MAX];
+    int rc = abw_path_normalize(dst, ndst);
+    if (rc != 0) return rc;
+    for (size_t i = 0; i < p->rule_count; ++i) {
+        if (strcmp(p->rules[i].dst, ndst) != 0) continue;
+        /* Only synthetic backing belongs to us; a real bind's host object must
+         * not be mutated by a sandbox setup option. */
+        if (!p->rules[i].synthetic) return -EPERM;
+        return chmod(p->rules[i].src, perms & 07777) == 0 ? 0 : -errno;
+    }
+    return -ENOENT;
+}
+
+int abw_policy_add_data(abw_policy_t *p, int fd, const char *dst, abw_mode_t mode, unsigned perms) {
+    if (p->rule_count >= ABW_MAX_RULES) return -E2BIG;
+    if (fd < 0) return -EBADF;
+    if (perms > 07777) perms = 0600;
+    char ndst[PATH_MAX];
+    int rc = abw_path_normalize(dst, ndst);
+    if (rc != 0) return rc;
+    if (reserved_virtual_path(ndst)) return -EPERM;
+
+    char dir[PATH_MAX], host[PATH_MAX];
+    if (snprintf(dir, sizeof(dir), "%s/internal/data", p->session_root) >= (int)sizeof(dir)) return -ENAMETOOLONG;
+    rc = abw_mkdir_p(dir, 0700);
+    if (rc != 0) return rc;
+    if (snprintf(host, sizeof(host), "%s/%zu", dir, p->rule_count) >= (int)sizeof(host)) return -ENAMETOOLONG;
+
+    int out = open(host, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (out < 0) return -errno;
+    char buf[65536];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            rc = -errno;
+            break;
+        }
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                rc = -errno;
+                break;
+            }
+            off += w;
+        }
+        if (rc != 0) break;
+    }
+    if (rc == 0 && fchmod(out, perms) != 0) rc = -errno;
+    if (close(out) != 0 && rc == 0) rc = -errno;
+    if (rc != 0) {
+        unlink(host);
+        return rc;
+    }
+
+    abw_rule_t *rule = &p->rules[p->rule_count++];
+    copy_path(rule->src, host);
+    copy_path(rule->dst, ndst);
+    rule->mode = mode;
+    rule->synthetic = true;
+    rule->is_file = true;
+    return 0;
+}
+
+int abw_policy_remount_ro(abw_policy_t *p, const char *dst) {
+    abw_policy_invalidate_cache();
+    char ndst[PATH_MAX];
+    int rc = abw_path_normalize(dst, ndst);
+    if (rc != 0) return rc;
+    for (size_t i = 0; i < p->rule_count; ++i) {
+        if (strcmp(p->rules[i].dst, ndst) != 0) continue;
+        p->rules[i].mode = ABW_MODE_RO;
+        return 0;
+    }
+    return -ENOENT;
 }
 
 int abw_policy_add_proc(abw_policy_t *p, const char *dst) {
@@ -228,6 +331,7 @@ int abw_policy_add_proc(abw_policy_t *p, const char *dst) {
     copy_path(rule->dst, ndst);
     rule->mode = ABW_MODE_RO;
     rule->synthetic = true;
+    rule->is_file = false;
     copy_path(p->proc_dst, ndst);
     p->proc_enabled = true;
     return 0;
@@ -256,7 +360,18 @@ static int materialize_mountpoint(abw_policy_t *p, const char *dst) {
 
 int abw_policy_prepare(abw_policy_t *p) {
     for (size_t i = 1; i < p->rule_count; ++i) {
-        int rc = materialize_mountpoint(p, p->rules[i].dst);
+        int rc;
+        if (p->rules[i].is_file) {
+            /* File-backed rules (--file/--bind-data) already exist on disk;
+             * only their mountpoint parent needs to appear in the skeleton. */
+            char parent[PATH_MAX];
+            const char *rel = p->rules[i].dst[0] == '/' ? p->rules[i].dst + 1 : p->rules[i].dst;
+            rc = abw_join_path(p->root_host, rel, parent, sizeof(parent));
+            if (rc != 0) return rc;
+            rc = ensure_parent(parent);
+        } else {
+            rc = materialize_mountpoint(p, p->rules[i].dst);
+        }
         if (rc != 0) return rc;
     }
     for (size_t i = 0; i < p->symlink_count; ++i) {
@@ -306,14 +421,146 @@ static int map_no_symlink(const abw_policy_t *p, const char *vpath, abw_resolved
     return 0;
 }
 
+/* A declared --symlink DST exists in the virtual namespace itself, not in any
+ * bind. It must therefore take part in path walking even when a bind covers the
+ * same prefix (the common `--ro-bind / / --symlink ...` form would otherwise
+ * shadow it), exactly as a real symlink on the backing filesystem would. */
+static const abw_symlink_t *find_declared_symlink(const abw_policy_t *p, const char *vpath) {
+    for (size_t i = 0; i < p->symlink_count; ++i)
+        if (!strcmp(p->symlinks[i].dst, vpath)) return &p->symlinks[i];
+    return NULL;
+}
+
+/* Map a virtual path onto the synthetic root, where policy_prepare() has
+ * materialised declared symlinks. Used for lstat-style lookups that must
+ * observe the link itself rather than its target. */
+static int map_synthetic_root(const abw_policy_t *p, const char *vpath, abw_resolved_path_t *out) {
+    if (p->rule_count == 0 || !p->rules[0].synthetic) return -ENOENT;
+    const char *suffix = NULL;
+    if (!abw_path_prefix(p->rules[0].dst, vpath, &suffix)) return -ENOENT;
+    char host[PATH_MAX];
+    int rc = abw_join_path(p->rules[0].src, suffix ? suffix : "", host, sizeof(host));
+    if (rc != 0) return rc;
+    copy_path(out->virtual_path, vpath);
+    copy_path(out->host_path, host);
+    out->mode = ABW_MODE_RO;
+    out->rule = (abw_rule_t *)&p->rules[0];
+    return 0;
+}
+
 static int append_remaining(const char *base, const char *remaining, char out[PATH_MAX]) {
     if (!remaining || !*remaining) return copy_path(out, base);
     return abw_join_path(base, remaining, out, PATH_MAX);
 }
 
+/* ------------------------------------------------------------------ */
+/* Resolution cache                                                     */
+/* ------------------------------------------------------------------ */
+
+#define ABW_PATH_CACHE_SLOTS 64
+
+typedef struct {
+    unsigned long epoch;
+    char virtual_path[PATH_MAX];
+    char host_path[PATH_MAX];
+    bool follow_final;
+    bool allow_missing_final;
+    abw_mode_t mode;
+    const abw_rule_t *rule;
+} path_cache_entry_t;
+
+/* Static rather than heap: the cache must stay usable from the signal and
+ * cleanup paths, and 64 entries is a bounded, small amount of BSS. */
+static path_cache_entry_t path_cache[ABW_PATH_CACHE_SLOTS];
+static bool path_cache_enabled = true;
+/* Entries are stamped with the current epoch. Invalidation is a single
+ * increment: clearing ~500 KB of BSS is far more expensive than the lookups it
+ * would save, which matters because the dynamic linker resolves hundreds of
+ * paths during startup. */
+static unsigned long path_cache_epoch = 1;
+
+static unsigned path_cache_hash(const char *vpath, bool follow, bool missing) {
+    unsigned h = 2166136261u;
+    for (const unsigned char *q = (const unsigned char *)vpath; *q; ++q) {
+        h ^= *q;
+        h *= 16777619u;
+    }
+    h ^= (unsigned)follow * 31u + (unsigned)missing * 131u;
+    return h;
+}
+
+void abw_policy_invalidate_cache(void) {
+    path_cache_epoch++;
+    if (path_cache_epoch == 0) {
+        /* Wrapped: clear once so stale stamps cannot match. */
+        memset(path_cache, 0, sizeof(path_cache));
+        path_cache_epoch = 1;
+    }
+}
+
+/* Proc paths depend on the calling process's tree (self/task/fd), and the proc
+ * layer re-derives them per pid, so they are never cached. */
+static bool path_cacheable(const abw_policy_t *p, const char *vpath) {
+    if (!path_cache_enabled || vpath[0] != '/') return false;
+    if (p->proc_enabled) {
+        const char *suffix = NULL;
+        if (abw_path_prefix(p->proc_dst, vpath, &suffix)) return false;
+    }
+    if (reserved_virtual_path(vpath)) return false;
+    return true;
+}
+
+static bool path_cache_lookup(const abw_policy_t *p, const char *vpath, bool follow_final,
+                              bool allow_missing_final, abw_resolved_path_t *out) {
+    if (!path_cacheable(p, vpath)) return false;
+    path_cache_entry_t *e = &path_cache[path_cache_hash(vpath, follow_final, allow_missing_final) % ABW_PATH_CACHE_SLOTS];
+    if (e->epoch != path_cache_epoch) return false;
+    if (e->follow_final != follow_final || e->allow_missing_final != allow_missing_final) return false;
+    if (strcmp(e->virtual_path, vpath) != 0) return false;
+
+    copy_path(out->virtual_path, e->virtual_path);
+    copy_path(out->host_path, e->host_path);
+    out->mode = e->mode;
+    out->rule = e->rule;
+    return true;
+}
+
+static void path_cache_store(const abw_policy_t *p, const char *vpath, bool follow_final,
+                             bool allow_missing_final, const abw_resolved_path_t *in) {
+    if (!path_cacheable(p, vpath)) return;
+    path_cache_entry_t *e = &path_cache[path_cache_hash(vpath, follow_final, allow_missing_final) % ABW_PATH_CACHE_SLOTS];
+    copy_path(e->virtual_path, vpath);
+    copy_path(e->host_path, in->host_path);
+    e->mode = in->mode;
+    e->rule = in->rule;
+    e->follow_final = follow_final;
+    e->allow_missing_final = allow_missing_final;
+    e->epoch = path_cache_epoch;
+}
+
+static bool path_cache_lookup(const abw_policy_t *p, const char *vpath, bool follow_final,
+                              bool allow_missing_final, abw_resolved_path_t *out);
+static void path_cache_store(const abw_policy_t *p, const char *vpath, bool follow_final,
+                             bool allow_missing_final, const abw_resolved_path_t *in);
+static int resolve_uncached(const abw_policy_t *p, const char *virtual_path,
+                            bool follow_final, bool allow_missing_final,
+                            abw_resolved_path_t *out);
+
 int abw_policy_resolve(const abw_policy_t *p, const char *virtual_path,
                        bool follow_final, bool allow_missing_final,
                        abw_resolved_path_t *out) {
+    /* Consult the cache first: resolution is dominated by repeated lookups of
+     * the same paths (dynamic linker library probing, package-manager walks). */
+    if (path_cache_lookup(p, virtual_path, follow_final, allow_missing_final, out)) return 0;
+
+    int rc = resolve_uncached(p, virtual_path, follow_final, allow_missing_final, out);
+    if (rc == 0) path_cache_store(p, virtual_path, follow_final, allow_missing_final, out);
+    return rc;
+}
+
+static int resolve_uncached(const abw_policy_t *p, const char *virtual_path,
+                            bool follow_final, bool allow_missing_final,
+                            abw_resolved_path_t *out) {
     char current[PATH_MAX];
     int rc = abw_path_normalize(virtual_path, current);
     if (rc != 0) return rc;
@@ -343,6 +590,37 @@ int abw_policy_resolve(const abw_policy_t *p, const char *virtual_path,
             }
             copy_path(accum, next_accum);
 
+            const abw_symlink_t *declared = find_declared_symlink(p, accum);
+            if (declared) {
+                if (!is_final || follow_final) {
+                    /* Expand the declared target as if the kernel had read it. */
+                    char parent[PATH_MAX];
+                    copy_path(parent, accum);
+                    char *slash = strrchr(parent, '/');
+                    if (!slash || slash == parent) copy_path(parent, "/");
+                    else *slash = '\0';
+
+                    char expanded[PATH_MAX];
+                    if (declared->target[0] == '/') rc = abw_path_normalize(declared->target, expanded);
+                    else {
+                        char tmp[PATH_MAX];
+                        if (snprintf(tmp, sizeof(tmp), "%s%s%s", parent,
+                                     !strcmp(parent, "/") ? "" : "/", declared->target) >= (int)sizeof(tmp))
+                            return -ENAMETOOLONG;
+                        rc = abw_path_normalize(tmp, expanded);
+                    }
+                    if (rc != 0) return rc;
+                    char with_rest[PATH_MAX];
+                    rc = append_remaining(expanded, save, with_rest);
+                    if (rc != 0) return rc;
+                    rc = abw_path_normalize(with_rest, current);
+                    if (rc != 0) return rc;
+                    goto restart_resolution;
+                }
+                /* Not following: report the materialised link itself. */
+                return map_synthetic_root(p, accum, out);
+            }
+
             abw_resolved_path_t mapped;
             rc = map_no_symlink(p, accum, &mapped);
             if (rc != 0) return rc;
@@ -350,6 +628,18 @@ int abw_policy_resolve(const abw_policy_t *p, const char *virtual_path,
             if (lstat(mapped.host_path, &st) != 0) {
                 if (errno == ENOENT && is_final && allow_missing_final) {
                     return map_no_symlink(p, accum, out);
+                }
+                /* Android/SELinux commonly allows traversal but not stat of an
+                 * intermediate directory (e.g. /linkerconfig, parts of /data).
+                 * Failing here would deny a path the kernel is perfectly happy
+                 * to open -- and it makes the dynamic linker emit a bogus
+                 * "failed to find linker configuration" warning on every run.
+                 * For a non-final component, EACCES means "cannot inspect", not
+                 * "cannot traverse", so continue and let the kernel produce the
+                 * authoritative result for the final lookup. */
+                if (errno == EACCES && !is_final) {
+                    tok = strtok_r(NULL, "/", &save);
+                    continue;
                 }
                 return -errno;
             }
@@ -390,6 +680,51 @@ restart_resolution:
     return -ELOOP;
 }
 
+static const abw_rule_t *find_rule_by_host(const abw_policy_t *p, const char *canon, const char **suffix) {
+    const abw_rule_t *best = NULL;
+    const char *best_suffix = NULL;
+    size_t best_len = 0;
+    for (size_t i = 0; i < p->rule_count; ++i) {
+        const char *s = NULL;
+        if (!abw_path_prefix(p->rules[i].src, canon, &s)) continue;
+        size_t n = strlen(p->rules[i].src);
+        if (!best || n > best_len) {
+            best = &p->rules[i];
+            best_len = n;
+            best_suffix = s;
+        }
+    }
+    if (suffix) *suffix = best_suffix;
+    return best;
+}
+
+int abw_policy_host_mode(const abw_policy_t *p, const char *host_path, abw_mode_t *mode) {
+    /* Fast path: paths handed to us by /proc/<pid>/fd are already resolved, so
+     * a direct longest-prefix match avoids a per-call realpath() walk. */
+    const char *suffix = NULL;
+    const abw_rule_t *r = find_rule_by_host(p, host_path, &suffix);
+    if (!r) {
+        char canon[PATH_MAX];
+        char *rp = realpath(host_path, NULL);
+        if (rp) {
+            int rc = copy_path(canon, rp);
+            free(rp);
+            if (rc != 0) return rc;
+        } else {
+            if (errno != ENOENT) return -errno;
+            if (copy_path(canon, host_path) != 0) return -ENAMETOOLONG;
+        }
+        r = find_rule_by_host(p, canon, &suffix);
+        if (!r) return -ENOENT;
+        if (internal_host_path(p, canon) && !(r->synthetic && internal_host_path(p, r->src))) return -ENOENT;
+        *mode = r->mode;
+        return 0;
+    }
+    if (internal_host_path(p, host_path) && !(r->synthetic && internal_host_path(p, r->src))) return -ENOENT;
+    *mode = r->mode;
+    return 0;
+}
+
 int abw_policy_reverse(const abw_policy_t *p, const char *host_path, char out[PATH_MAX]) {
     char canon[PATH_MAX];
     char *rp = realpath(host_path, NULL);
@@ -400,19 +735,8 @@ int abw_policy_reverse(const abw_policy_t *p, const char *host_path, char out[PA
         if (errno != ENOENT) return -errno;
         if (copy_path(canon, host_path) != 0) return -ENAMETOOLONG;
     }
-    const abw_rule_t *best = NULL;
     const char *best_suffix = NULL;
-    size_t best_len = 0;
-    for (size_t i = 0; i < p->rule_count; ++i) {
-        const char *suffix = NULL;
-        if (!abw_path_prefix(p->rules[i].src, canon, &suffix)) continue;
-        size_t n = strlen(p->rules[i].src);
-        if (!best || n > best_len) {
-            best = &p->rules[i];
-            best_len = n;
-            best_suffix = suffix;
-        }
-    }
+    const abw_rule_t *best = find_rule_by_host(p, canon, &best_suffix);
     if (!best) return -ENOENT;
     if (internal_host_path(p, canon) && !(best->synthetic && internal_host_path(p, best->src))) return -ENOENT;
     char tmp[PATH_MAX];

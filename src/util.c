@@ -1,8 +1,10 @@
 #define _GNU_SOURCE
 #include "abwrap/util.h"
+#include "abwrap/log.h"
 
 #include <dirent.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,34 +13,96 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-void abw_warn(const char *fmt, ...) {
-    va_list ap;
-    fprintf(stderr, "abwrap: warning: ");
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fputc('\n', stderr);
+/* ------------------------------------------------------------------ */
+/* Cleanup registry                                                     */
+/* ------------------------------------------------------------------ */
+
+#define ABW_MAX_CLEANUPS 16
+
+static struct {
+    abw_cleanup_fn fn;
+    void *arg;
+} cleanups[ABW_MAX_CLEANUPS];
+static size_t cleanup_count;
+static bool cleanup_running;
+static volatile sig_atomic_t shutdown_signo;
+static bool handlers_installed;
+
+int abw_cleanup_push(abw_cleanup_fn fn, void *arg) {
+    if (cleanup_count >= ABW_MAX_CLEANUPS) return -E2BIG;
+    cleanups[cleanup_count].fn = fn;
+    cleanups[cleanup_count].arg = arg;
+    cleanup_count++;
+    return 0;
 }
 
-void abw_info(bool enabled, const char *fmt, ...) {
-    if (!enabled) return;
-    va_list ap;
-    fprintf(stderr, "abwrap: ");
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fputc('\n', stderr);
+void abw_cleanup_run(void) {
+    if (cleanup_running) return;
+    cleanup_running = true;
+    while (cleanup_count > 0) {
+        cleanup_count--;
+        abw_cleanup_fn fn = cleanups[cleanup_count].fn;
+        void *arg = cleanups[cleanup_count].arg;
+        cleanups[cleanup_count].fn = NULL;
+        cleanups[cleanup_count].arg = NULL;
+        if (fn) fn(arg);
+    }
+    cleanup_running = false;
 }
+
+int abw_shutdown_requested(void) { return (int)shutdown_signo; }
+
+void abw_shutdown_reraise(void) {
+    int signo = (int)shutdown_signo;
+    if (signo <= 0) _exit(128);
+    signal(signo, SIG_DFL);
+    raise(signo);
+    _exit(128 + signo);
+}
+
+static void shutdown_handler(int signo) {
+    /* Keep the handler minimal: record the request and let the wait loop do
+     * the teardown.  Doing filesystem work here can deadlock inside malloc. */
+    shutdown_signo = signo;
+}
+
+void abw_cleanup_install_handlers(void) {
+    if (handlers_installed) return;
+    handlers_installed = true;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = shutdown_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* no SA_RESTART: waitpid must return EINTR */
+    const int sigs[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); ++i)
+        (void)sigaction(sigs[i], &sa, NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* Fatal errors                                                         */
+/* ------------------------------------------------------------------ */
 
 void abw_die(const char *fmt, ...) {
     va_list ap;
-    fprintf(stderr, "abwrap: ");
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
+    char body[1024];
+    vsnprintf(body, sizeof(body), fmt, ap);
     va_end(ap);
-    fputc('\n', stderr);
-    exit(2);
+
+    /* Fatal messages are the one thing that must always reach the caller,
+     * even when the log sink is a file. */
+    fprintf(stderr, "abwrap: %s\n", body);
+    fflush(stderr);
+    abw_log(ABW_LOG_ERROR, "%s", body);
+
+    abw_cleanup_run();
+    abw_shutdown_reraise();
 }
+
+/* ------------------------------------------------------------------ */
+/* Path helpers                                                         */
+/* ------------------------------------------------------------------ */
 
 bool abw_path_prefix(const char *prefix, const char *path, const char **suffix_out) {
     size_t n = strlen(prefix);
