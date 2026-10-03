@@ -11,10 +11,15 @@
 
 #define ABW_VERSION "3.0.4"
 
+/* Option name used in the usage line, taken from argv[0] like bwrap does, so
+ * scripts that install abwrap under another name still see themselves. */
+static const char *g_argv0 = "abwrap";
+
 void abw_cli_usage(FILE *f) {
     fprintf(f,
+        "usage: %s [OPTIONS...] [--] COMMAND [ARGS...]\n\n", g_argv0);
+    fprintf(f,
         "abwrap " ABW_VERSION " - Android-compatible userspace filesystem sandbox\n\n"
-        "Usage: abwrap [OPTIONS...] -- COMMAND [ARGS...]\n\n"
         "Filesystem:\n"
         "  --ro-bind SRC DST       expose SRC at DST, deny mutations with EROFS\n"
         "  --ro-bind-try SRC DST   same, ignore missing SRC\n"
@@ -22,12 +27,15 @@ void abw_cli_usage(FILE *f) {
         "  --bind-try SRC DST      writable bind, ignore missing SRC\n"
         "  --dev-bind SRC DST      bwrap-compatible writable bind alias\n"
         "  --dev-bind-try SRC DST  same, ignore missing SRC\n"
+        "  --bind-fd FD DST        bind the object FD refers to, writable\n"
+        "  --ro-bind-fd FD DST     same, read-only\n"
         "  --tmpfs DST             ephemeral writable directory (disk-backed on Android)\n"
         "  --dir DST               ephemeral writable directory\n"
         "  --file FD DST           expose data read from FD as a read-only file\n"
         "  --bind-data FD DST      expose data read from FD as a writable file\n"
         "  --ro-bind-data FD DST   alias for --file\n"
         "  --perms OCTAL           permissions for the next --file/--bind-data/--tmpfs/--dir\n"
+        "  --size BYTES            size for the next --tmpfs (accepted; not enforced here)\n"
         "  --remount-ro DST        make an already-bound DST read-only\n"
         "  --chmod OCTAL DST       set permissions of a synthetic DST\n"
         "  --symlink TARGET DST    synthetic symlink in the virtual root\n"
@@ -62,8 +70,8 @@ void abw_cli_usage(FILE *f) {
         "namespaces; these are skipped silently and reported only at debug level:\n"
         "  --unshare-* --share-net --uid --gid --hostname --cap-add --cap-drop\n"
         "  --userns --userns2 --pidns --sync-fd --lock-file --file-label\n"
-        "  --exec-label --sandbox-uid --size --as-pid-1 --disable-userns\n"
-        "  --share-user --userns-block-fd --mqueue --overlay --tmp-overlay\n"
+        "  --exec-label --size --as-pid-1 --disable-userns\n"
+        "  --userns-block-fd --mqueue --overlay --tmp-overlay\n"
         "  --ro-overlay --overlay-src --not-a-security-boundary\n");
 }
 
@@ -72,7 +80,7 @@ void abw_cli_usage(FILE *f) {
  * ignored so that callers can share one argument vector with bwrap. */
 static bool silent_skip_noarg(const char *s) {
     return !strcmp(s, "--unshare-all") || !strcmp(s, "--unshare-user") ||
-           !strcmp(s, "--share-user") || !strcmp(s, "--unshare-user-try") ||
+           !strcmp(s, "--unshare-user-try") ||
            !strcmp(s, "--unshare-pid") || !strcmp(s, "--unshare-ipc") ||
            !strcmp(s, "--unshare-uts") || !strcmp(s, "--unshare-cgroup") ||
            !strcmp(s, "--unshare-cgroup-try") || !strcmp(s, "--unshare-net") ||
@@ -87,7 +95,6 @@ static bool silent_skip_arg(const char *s) {
            !strcmp(s, "--userns") || !strcmp(s, "--userns2") || !strcmp(s, "--pidns") ||
            !strcmp(s, "--sync-fd") || !strcmp(s, "--lock-file") ||
            !strcmp(s, "--file-label") || !strcmp(s, "--exec-label") ||
-           !strcmp(s, "--sandbox-uid") || !strcmp(s, "--size") ||
            !strcmp(s, "--userns-block-fd") || !strcmp(s, "--mqueue") ||
            !strcmp(s, "--overlay-src") || !strcmp(s, "--overlay") ||
            !strcmp(s, "--tmp-overlay") || !strcmp(s, "--ro-overlay");
@@ -321,6 +328,10 @@ int abw_cli_apply_fs_ops(const abw_options_t *o, abw_policy_t *policy) {
 }
 
 int abw_cli_parse(abw_options_t *o, int argc, char **argv) {
+    if (argc > 0 && argv[0] && *argv[0]) {
+        const char *slash = strrchr(argv[0], '/');
+        g_argv0 = slash ? slash + 1 : argv[0];
+    }
     memset(o, 0, sizeof(*o));
     o->backend = ABW_BACKEND_AUTO;
     o->info_fd = -1;
@@ -330,6 +341,10 @@ int abw_cli_parse(abw_options_t *o, int argc, char **argv) {
     o->seccomp_fd = -1;
     unsigned pending_perms = 0;
     bool pending_perms_set = false;
+    /* --size has no userspace equivalent (disk-backed ephemeral storage), but
+     * bwrap rejects a dangling one, so track it to fail the same way rather
+     * than accepting a typo silently. */
+    bool pending_size_set = false;
 
     char **xargv = NULL;
     int xargc = 0;
@@ -342,7 +357,10 @@ int abw_cli_parse(abw_options_t *o, int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         char *a = argv[i];
         if (!strcmp(a, "--")) {
-            if (i + 1 >= argc) abw_die("missing command after --");
+            if (i + 1 >= argc) {
+                abw_cli_usage(stderr);
+                abw_exit_fatal();
+            }
             cmd_index = i + 1;
             break;
         }
@@ -365,12 +383,12 @@ int abw_cli_parse(abw_options_t *o, int argc, char **argv) {
             if (++i >= argc || parse_backend(argv[i], &o->backend) != 0) abw_die("--backend requires auto|seccomp|ptrace");
             continue;
         }
-        if (!strcmp(a, "--state-dir")) { if (++i >= argc) abw_die("--state-dir requires DIR"); o->state_dir = argv[i]; continue; }
-        if (!strcmp(a, "--chdir")) { if (++i >= argc) abw_die("--chdir requires DIR"); o->chdir = argv[i]; continue; }
-        if (!strcmp(a, "--argv0")) { if (++i >= argc) abw_die("--argv0 requires VALUE"); o->argv0 = argv[i]; continue; }
-        if (!strcmp(a, "--log")) { if (++i >= argc) abw_die("--log requires FILE"); o->log_file = argv[i]; continue; }
+        if (!strcmp(a, "--state-dir")) { if (++i >= argc) abw_die("--state-dir takes an argument"); o->state_dir = argv[i]; continue; }
+        if (!strcmp(a, "--chdir")) { if (++i >= argc) abw_die("--chdir takes one argument"); o->chdir = argv[i]; continue; }
+        if (!strcmp(a, "--argv0")) { if (++i >= argc) abw_die("--argv0 takes one argument"); o->argv0 = argv[i]; continue; }
+        if (!strcmp(a, "--log")) { if (++i >= argc) abw_die("--log takes an argument"); o->log_file = argv[i]; continue; }
         if (!strcmp(a, "--preserve-fd")) {
-            if (++i >= argc) abw_die("--preserve-fd requires FD");
+            if (++i >= argc) abw_die("--preserve-fd takes an argument");
             if (o->preserve_fd_count >= ABW_MAX_PRESERVE_FDS) abw_die("too many --preserve-fd");
             int fd = -1;
             if (parse_fd(argv[i], &fd) != 0) abw_die("bad --preserve-fd: %s", argv[i]);
@@ -378,42 +396,43 @@ int abw_cli_parse(abw_options_t *o, int argc, char **argv) {
             continue;
         }
         if (!strcmp(a, "--setenv")) {
-            if (i + 2 >= argc) abw_die("--setenv requires NAME VALUE");
+            if (i + 2 >= argc) abw_die("--setenv takes two arguments");
             char *name = argv[++i];
             char *value = argv[++i];
             if (add_env_op(o, ABW_ENV_SET, name, value) != 0) abw_die("too many env operations");
             continue;
         }
         if (!strcmp(a, "--unsetenv")) {
-            if (++i >= argc) abw_die("--unsetenv requires NAME");
+            if (++i >= argc) abw_die("--unsetenv takes an argument");
             if (add_env_op(o, ABW_ENV_UNSET, argv[i], NULL) != 0) abw_die("too many env operations");
             continue;
         }
         if (!strcmp(a, "--info-fd")) {
-            if (++i >= argc || parse_fd(argv[i], &o->info_fd) != 0) abw_die("--info-fd requires FD");
+            if (++i >= argc || parse_fd(argv[i], &o->info_fd) != 0) abw_die("--info-fd takes an argument");
             continue;
         }
         if (!strcmp(a, "--json-status-fd")) {
-            if (++i >= argc || parse_fd(argv[i], &o->json_status_fd) != 0) abw_die("--json-status-fd requires FD");
+            if (++i >= argc || parse_fd(argv[i], &o->json_status_fd) != 0) abw_die("--json-status-fd takes an argument");
             continue;
         }
         if (!strcmp(a, "--block-fd")) {
-            if (++i >= argc || parse_fd(argv[i], &o->block_fd) != 0) abw_die("--block-fd requires FD");
+            if (++i >= argc || parse_fd(argv[i], &o->block_fd) != 0) abw_die("--block-fd takes an argument");
             continue;
         }
         if (!strcmp(a, "--args")) {
             /* Top-level --args was already expanded; a remaining one came from
              * the content of another --args FD. bwrap does not recurse, so
              * consume the descriptor and drop it. */
-            if (++i >= argc) abw_die("--args requires FD");
+            if (++i >= argc) abw_die("--args takes an argument");
             continue;
         }
         if (!strcmp(a, "--seccomp") || !strcmp(a, "--add-seccomp-fd")) {
-            if (++i >= argc || parse_fd(argv[i], &o->seccomp_fd) != 0) abw_die("%s requires FD", a);
+            if (++i >= argc || parse_fd(argv[i], &o->seccomp_fd) != 0) abw_die("%s takes an argument", a);
             continue;
         }
         if (!strcmp(a, "--perms")) {
-            if (++i >= argc || parse_octal(argv[i], &pending_perms) != 0) abw_die("--perms requires an octal mode");
+            if (++i >= argc) abw_die("--perms takes an argument");
+            if (parse_octal(argv[i], &pending_perms) != 0) abw_die("--perms takes an octal argument <= 07777");
             pending_perms_set = true;
             continue;
         }
@@ -423,7 +442,7 @@ int abw_cli_parse(abw_options_t *o, int argc, char **argv) {
             !strcmp(a, "--dev-bind") || !strcmp(a, "--dev-bind-try")) {
             bool ro = !strncmp(a, "--ro-", 5);
             bool try_only = strstr(a, "-try") != NULL;
-            if (i + 2 >= argc) abw_die("%s requires SRC DST", a);
+            if (i + 2 >= argc) abw_die("%s takes two arguments", a);
             abw_fs_op_t *op = add_fs_op(o, ABW_FS_BIND);
             op->src = argv[++i];
             op->dst = argv[++i];
@@ -432,17 +451,44 @@ int abw_cli_parse(abw_options_t *o, int argc, char **argv) {
             continue;
         }
         if (!strcmp(a, "--chmod")) {
-            if (i + 2 >= argc) abw_die("--chmod requires OCTAL PATH");
+            if (i + 2 >= argc) abw_die("--chmod takes two arguments");
             unsigned mode = 0;
-            if (parse_octal(argv[++i], &mode) != 0) abw_die("--chmod requires an octal mode");
+            if (++i >= argc) abw_die("--chmod takes two arguments");
+            if (parse_octal(argv[i], &mode) != 0) abw_die("--chmod takes an octal argument <= 07777");
             abw_fs_op_t *op = add_fs_op(o, ABW_FS_CHMOD);
             op->dst = argv[++i];
             op->perms = mode;
             op->perms_set = true;
             continue;
         }
+        /* bwrap --bind-fd/--ro-bind-fd FD DEST: bind whatever the caller's
+         * already-open fd refers to. bwrap resolves it via /proc/self/fd/N and
+         * keeps the fd to close a TOCTOU window; here the policy is built
+         * before the child is forked, so the fd is still open and
+         * /proc/self/fd/N resolves to the real host path. That drops bwrap's
+         * deleted-or-replaced-file guarantee, which is documented rather than
+         * silently assumed. */
+        if (!strcmp(a, "--bind-fd") || !strcmp(a, "--ro-bind-fd")) {
+            if (i + 2 >= argc) abw_die("--bind-fd takes two arguments");
+            int fd = -1;
+            if (parse_fd(argv[i + 1], &fd) != 0) abw_die("Invalid fd: %s", argv[i + 1]);
+            char *owned = NULL;
+            if (asprintf(&owned, "/proc/self/fd/%d", fd) < 0) abw_die("out of memory");
+            /* Wording matches bwrap. bwrap only validates that the argument
+             * parses and discovers an unusable fd later; failing here is the
+             * same text, just earlier. */
+            if (access(owned, F_OK) != 0)
+                abw_die("Invalid fd: %s", argv[i + 1]);
+            abw_fs_op_t *op = add_fs_op(o, ABW_FS_BIND);
+            op->src = owned;
+            i += 2;                       /* consume FD and DEST */
+            op->dst = argv[i];
+            op->mode = strcmp(a, "--ro-bind-fd") ? ABW_MODE_RW : ABW_MODE_RO;
+            continue;
+        }
         if (!strcmp(a, "--tmpfs") || !strcmp(a, "--dir")) {
-            if (++i >= argc) abw_die("%s requires DST", a);
+            if (++i >= argc) abw_die("%s takes an argument", a);
+            pending_size_set = false;
             abw_fs_op_t *op = add_fs_op(o, ABW_FS_EPHEMERAL);
             op->dst = argv[i];
             op->src = a + 2; /* "tmpfs" or "dir" */
@@ -452,9 +498,9 @@ int abw_cli_parse(abw_options_t *o, int argc, char **argv) {
             continue;
         }
         if (!strcmp(a, "--file") || !strcmp(a, "--bind-data") || !strcmp(a, "--ro-bind-data")) {
-            if (i + 2 >= argc) abw_die("%s requires FD DST", a);
+            if (i + 2 >= argc) abw_die("%s takes two arguments", a);
             int fd = -1;
-            if (parse_fd(argv[++i], &fd) != 0) abw_die("%s requires a numeric FD", a);
+            if (parse_fd(argv[++i], &fd) != 0) abw_die("%s takes two arguments", a);
             if (add_data_fd(o, fd) != 0) abw_die("too many data file descriptors");
             abw_fs_op_t *op = add_fs_op(o, ABW_FS_DATA);
             op->fd = fd;
@@ -466,34 +512,58 @@ int abw_cli_parse(abw_options_t *o, int argc, char **argv) {
             continue;
         }
         if (!strcmp(a, "--remount-ro")) {
-            if (++i >= argc) abw_die("--remount-ro requires DST");
+            if (++i >= argc) abw_die("--remount-ro takes one argument");
             abw_fs_op_t *op = add_fs_op(o, ABW_FS_REMOUNT_RO);
             op->dst = argv[i];
             continue;
         }
         if (!strcmp(a, "--symlink")) {
-            if (i + 2 >= argc) abw_die("--symlink requires TARGET DST");
+            if (i + 2 >= argc) abw_die("--symlink takes two arguments");
             abw_fs_op_t *op = add_fs_op(o, ABW_FS_SYMLINK);
             op->src = argv[++i];
             op->dst = argv[++i];
             continue;
         }
         if (!strcmp(a, "--proc") || !strcmp(a, "--dev")) {
-            if (++i >= argc) abw_die("%s requires DST", a);
+            if (++i >= argc) abw_die("%s takes an argument", a);
             abw_fs_op_t *op = add_fs_op(o, !strcmp(a, "--proc") ? ABW_FS_PROC : ABW_FS_DEV);
             op->dst = argv[i];
+            continue;
+        }
+        if (!strcmp(a, "--size")) {
+            if (++i >= argc) abw_die("--size takes an argument");
+            {   /* bwrap requires a non-zero byte count here */
+                char *end = NULL;
+                errno = 0;
+                unsigned long long v = strtoull(argv[i], &end, 10);
+                if (errno != 0 || !end || *end || v == 0)
+                    abw_die("--size takes a non-zero number of bytes");
+            }
+            pending_size_set = true;
+            skip_note(a);
             continue;
         }
         if (silent_skip_noarg(a)) { skip_note(a); continue; }
         if (silent_skip_arg(a)) {
             skip_note(a);
-            if (++i >= argc) abw_die("%s requires an argument", a);
+            if (++i >= argc) abw_die("%s takes an argument", a);
             continue;
         }
-        abw_die("unknown option: %s (try --help)", a);
+        abw_die("Unknown option %s", a);
     }
 
-    if (cmd_index < 0 || cmd_index >= argc) abw_die("missing command (use -- COMMAND)");
+    /* A modifier that no following option consumed is a user mistake, not a
+     * no-op: bwrap dies here, and silently ignoring it would let a caller
+     * believe --perms took effect. Wording follows bwrap. */
+    if (pending_perms_set)
+        abw_die("--perms must be followed by an option that creates a file");
+    if (pending_size_set)
+        abw_die("--size must be followed by --tmpfs");
+
+    if (cmd_index < 0 || cmd_index >= argc) {
+        abw_cli_usage(stderr);
+        abw_exit_fatal();
+    }
     o->argv = argv;
     o->argc = argc;
     o->cmd_index = cmd_index;

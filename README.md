@@ -147,6 +147,20 @@ build/abwrap --verbose --log /tmp/abwrap.log --ro-bind / / -- /bin/sh -c 'echo h
 ./scripts/run-tests.sh
 ```
 
+### bwrap CLI compatibility
+
+The command-line contract is matched to bwrap, including exit codes (`1` for a
+fatal error, `0` for `--help`/`--version`, otherwise the sandboxed process's
+status), the `usage: <argv0> [OPTIONS...] [--] COMMAND [ARGS...]` shape, and
+rejecting an unconsumed `--perms`/`--size` instead of silently ignoring it.
+Options that exist in bwrap but have no userspace equivalent are accepted and
+skipped so a caller can share one argument vector; see
+[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+
+```bash
+tests/cli_compat.sh build-termux/abwrap
+```
+
 The host integration suite covers the original scenarios plus regressions for broad root-bind `/proc/self/fd` handling, writable special endpoints such as `/dev/null` under an RO root, and true host integrity after denied raw syscalls. Native Termux testing additionally compiles `arch_unit_test`, `policy_unit_test`, and the raw/openat/filesystem syscall probes, then runs common Bash/Python workloads through the actual device linker/runtime. Root listing is checked as host-permission parity; `$PREFIX` is used as the positive RO-directory-enumeration case.
 
 Warning-clean builds:

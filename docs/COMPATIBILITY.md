@@ -12,11 +12,13 @@ Status legend: **implemented** = real semantics here; **compatible** = same inte
 | `--bind-try SRC DST` | implemented | missing source ignored |
 | `--dev-bind SRC DST` | implemented | writable bind alias |
 | `--dev-bind-try SRC DST` | implemented | missing source ignored |
+| `--bind-fd FD DST` | implemented | binds the object the caller's fd refers to; the fd is resolved through `/proc/self/fd/N` while it is still open |
+| `--ro-bind-fd FD DST` | implemented | same, read-only |
 | `--remount-ro DST` | implemented | downgrades the matching rule to read-only |
 | `--tmpfs DST` | compatible | private ephemeral disk-backed RW directory |
 | `--dir DST` | compatible | ephemeral RW directory |
 | `--perms OCTAL` | implemented | applies to the next `--file`/`--bind-data`/`--tmpfs`/`--dir` |
-| `--size BYTES` | skipped | disk-backed ephemeral storage has no tmpfs size accounting |
+| `--size BYTES` | skipped | disk-backed ephemeral storage has no tmpfs size accounting; a dangling `--size` is rejected exactly as bwrap does |
 | `--chmod OCTAL DST` | implemented | only synthetic (session-private) objects; a real bind is refused with `EPERM` |
 | `--file FD DST` | implemented | copies FD contents into a session-private file |
 | `--bind-data FD DST` | implemented | as `--file`, writable |
@@ -47,6 +49,28 @@ Status legend: **implemented** = real semantics here; **compatible** = same inte
 | `--lock-file`, `--sync-fd` | skipped | no namespace to synchronise on |
 | `--as-pid-1`, `--disable-userns`, `--assert-userns-disabled`, `--not-a-security-boundary` | skipped | no pid/userns handling to adjust |
 | `--seccomp FD`, `--add-seccomp-fd FD` | rejected with a warning | arbitrary caller BPF cannot be merged with the internal TRACE policy without changing its meaning |
+
+## CLI behaviour
+
+The command-line contract, not just the option list, is matched to bwrap:
+
+- **exit codes**: `1` for a fatal setup or usage error (`die()` in bwrap exits
+  1, `usage()` uses `EXIT_FAILURE`), `0` for `--help` and `--version`, and the
+  sandboxed process's own status otherwise. `128` is reserved for "terminated by
+  a signal" and is never used for an argument error.
+- **usage line**: `usage: <argv0> [OPTIONS...] [--] COMMAND [ARGS...]`; the `--`
+  separator is optional, as it is in bwrap.
+- **argument validation**: an unconsumed modifier is an error rather than a
+  silent no-op — a dangling `--perms` or `--size` fails with bwrap's wording, so
+  a typo cannot be mistaken for an applied setting.
+- **unknown options** are rejected; options that exist in bwrap but cannot be
+  emulated here are accepted and ignored (see the matrix above).
+- `--opt=value` is *not* accepted, matching bwrap's exact-match parser. The
+  `--backend=`/`--log=` forms are abwrap extensions and do not affect
+  compatibility.
+
+`tests/cli_compat.sh` asserts all of the above and is registered as the
+`cli-compat` CTest case.
 
 ## Executables
 

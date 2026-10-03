@@ -52,9 +52,18 @@ void abw_cleanup_run(void) {
 
 int abw_shutdown_requested(void) { return (int)shutdown_signo; }
 
+/* Exit code for a fatal error that is not caused by a signal.
+ *
+ * bwrap exits 1 for usage errors and setup failures (utils.c die() -> exit(1),
+ * bubblewrap.c usage(EXIT_FAILURE, ...)). Callers that wrap bwrap check that,
+ * so abwrap must not invent its own convention here. 128 is deliberately not
+ * used: in shell convention that means "terminated by a signal", and reporting
+ * it for a plain argument error is simply wrong. */
+#define ABW_EXIT_FATAL 1
+
 void abw_shutdown_reraise(void) {
     int signo = (int)shutdown_signo;
-    if (signo <= 0) _exit(128);
+    if (signo <= 0) _exit(ABW_EXIT_FATAL);
     signal(signo, SIG_DFL);
     raise(signo);
     _exit(128 + signo);
@@ -83,6 +92,11 @@ void abw_cleanup_install_handlers(void) {
 /* Fatal errors                                                         */
 /* ------------------------------------------------------------------ */
 
+void abw_exit_fatal(void) {
+    abw_cleanup_run();
+    abw_shutdown_reraise();
+}
+
 void abw_die(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -90,10 +104,9 @@ void abw_die(const char *fmt, ...) {
     vsnprintf(body, sizeof(body), fmt, ap);
     va_end(ap);
 
-    /* Fatal messages are the one thing that must always reach the caller,
-     * even when the log sink is a file. */
-    fprintf(stderr, "abwrap: %s\n", body);
-    fflush(stderr);
+    /* The logger owns the sink: it writes the record to the log file when one
+     * is configured and always mirrors ABW_LOG_ERROR to fd 2. Printing here as
+     * well duplicated every fatal message. */
     abw_log(ABW_LOG_ERROR, "%s", body);
 
     abw_cleanup_run();

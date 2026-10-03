@@ -29,6 +29,18 @@
 - `--state-dir` is no longer read from beyond `--`; the sandboxed program's own
   argv can no longer redirect the session directory.
 
+### CLI compatibility with bwrap
+- Fatal errors now exit `1` like bwrap instead of `128` (`128` means
+  "terminated by a signal" and had been used for every argument error).
+- A dangling `--perms` or `--size` is rejected with bwrap's wording rather than
+  ignored, so a mistyped modifier cannot look like an applied setting.
+- Implement `--bind-fd` and `--ro-bind-fd`; every other bwrap option is either
+  implemented or accepted-and-skipped.
+- Usage line now matches bwrap's shape (`usage: <argv0> [OPTIONS...] [--]
+  COMMAND [ARGS...]`), with `--` marked optional as it actually is.
+- Add `tests/cli_compat.sh` (registered as CTest `cli-compat`) covering exit
+  codes, validation, option coverage and the usage line.
+
 ### Sandbox compatibility
 - Implement previously rejected bwrap options: `--file`, `--bind-data`,
   `--ro-bind-data`, `--perms` (also on `--tmpfs`/`--dir`), `--remount-ro`,

@@ -4,6 +4,10 @@
 #include <stddef.h>
 
 void abw_die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+/* Run registered cleanup and exit with the fatal-error status, without
+ * printing anything. For callers that have already produced their own
+ * diagnostic (e.g. a usage block). */
+void abw_exit_fatal(void) __attribute__((noreturn));
 int abw_mkdir_p(const char *path, unsigned mode);
 int abw_rm_rf(const char *path);
 bool abw_path_prefix(const char *prefix, const char *path, const char **suffix_out);

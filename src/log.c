@@ -214,12 +214,14 @@ static void emit(abw_log_level_t level, const char *fmt, va_list ap) {
         rotate_if_needed();
     }
 
-    /* Before the tracee exists there is no output to pollute, so startup
-     * warnings stay visible on fd 2.  After the seal only fatal errors do. */
-    if (level <= ABW_LOG_WARN && !stderr_sealed) {
+    /* Errors always reach fd 2: a caller that got a non-zero exit needs to see
+     * why the sandbox failed, whether or not the tracee has started. Warnings
+     * are only mirrored before the seal, because after that fd 2 belongs to the
+     * sandboxed program. */
+    if (level == ABW_LOG_ERROR || (level == ABW_LOG_WARN && !stderr_sealed)) {
         fprintf(stderr, "%sabwrap: %s%s\n", pfx ? pfx : "",
                 level == ABW_LOG_WARN ? "warning: " : "", body);
-        if (level <= ABW_LOG_WARN) fflush(stderr);
+        fflush(stderr);
     }
 }
 

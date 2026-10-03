@@ -51,6 +51,12 @@ if(BUILD_TESTING)
   add_executable(openat_probe_test tests/helpers/openat_probe.c)
   add_executable(fs_probe_test tests/helpers/fs_probe.c)
 
+  # CLI compatibility with bwrap: exit codes, argument validation, and that
+  # non-emulatable options are accepted rather than rejected. Runs everywhere
+  # (no assumption about host paths beyond a shell and echo).
+  add_test(NAME cli-compat
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_compat.sh $<TARGET_FILE:abwrap>)
+
   # The large Python integration suite assumes a conventional GNU/Linux host
   # filesystem (/bin, /usr/bin, ...). Termux has its own native diagnostics
   # suite under tests/termux_diagnostics.sh.
