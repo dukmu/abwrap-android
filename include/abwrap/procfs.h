@@ -18,6 +18,7 @@ int abw_procfs_translate(const abw_policy_t *policy, pid_t caller,
 int abw_procfs_reverse_host(const abw_policy_t *policy, pid_t caller,
                             const char *host_path, abw_proc_pid_visible_fn visible,
                             void *opaque, char virtual_path[PATH_MAX]);
+bool abw_procfs_is_snapshot(const abw_policy_t *policy, const char *host_path);
 
 int abw_procfs_readlink(const abw_policy_t *policy, pid_t caller,
                         const char *vpath, abw_proc_pid_visible_fn visible,

@@ -8,6 +8,7 @@ typedef struct {
     char dst[PATH_MAX];
     abw_mode_t mode;
     bool synthetic;
+    bool shadowed;
     /* Backed by a regular file (--file/--bind-data) rather than a directory;
      * mountpoint materialisation must not turn it into a directory. */
     bool is_file;

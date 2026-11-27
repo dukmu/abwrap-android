@@ -48,9 +48,17 @@ int main(void) {
     write_file(target_file, "ok");
     abw_policy_t p;
     must(abw_policy_init(&p, base));
+    must(abw_policy_add_ephemeral(&p, "/", "tmpfs"));
+    must(abw_policy_add_ephemeral(&p, "/nested", "tmpfs"));
+    must(abw_policy_add_bind(&p, target, "/nested/parents/target", ABW_MODE_RO, false));
     must(abw_policy_add_bind(&p, ro, "/tree", ABW_MODE_RO, false));
     must(abw_policy_add_bind(&p, rw, "/tree/w", ABW_MODE_RW, false));
     must(abw_policy_add_bind(&p, target, "/target", ABW_MODE_RO, false));
+    must(abw_policy_add_bind(&p, base, "/writable", ABW_MODE_RO, false));
+    must(abw_policy_add_bind(&p, base, "/writable", ABW_MODE_RW, false));
+    must(abw_policy_add_bind(&p, ro, "/locked", ABW_MODE_RW, false));
+    must(abw_policy_add_bind(&p, ro, "/locked", ABW_MODE_RW, false));
+    must(abw_policy_remount_ro(&p, "/locked"));
     must(abw_policy_add_proc(&p, "/proc"));
     /* The synthetic proc backing is supervisor-private but must stay writable
      * to an ordinary (non-root) UID so it can materialize entries at runtime. */
@@ -60,6 +68,15 @@ int main(void) {
     must(abw_policy_prepare(&p));
 
     abw_resolved_path_t r;
+    must(abw_policy_resolve(&p, "/nested/parents/target/v", true, false, &r));
+    assert(strcmp(r.host_path, target_file) == 0);
+    must(abw_policy_resolve(&p, "/locked", true, false, &r));
+    assert(r.mode == ABW_MODE_RO);
+    must(abw_policy_resolve(&p, "/writable", true, false, &r));
+    assert(r.mode == ABW_MODE_RW);
+    abw_mode_t mode;
+    must(abw_policy_host_mode(&p, base, &mode));
+    assert(mode == ABW_MODE_RW);
     must(abw_policy_resolve(&p, "/tree/w/new", false, true, &r));
     assert(r.mode == ABW_MODE_RW);
     must(abw_policy_resolve(&p, "/tree/new", false, true, &r));
@@ -68,7 +85,7 @@ int main(void) {
     assert(abw_policy_is_mountpoint(&p, "/tree/no") == 0);
 
     must(abw_policy_reverse(&p, target_file, out));
-    assert(strcmp(out, "/target/v") == 0);
+    assert(strcmp(out, "/nested/parents/target/v") == 0);
 
     char rel[PATH_MAX];
     assert(abw_policy_proc_relative(&p, "/proc/self/status", rel) == 1);
@@ -76,8 +93,6 @@ int main(void) {
     assert(abw_policy_resolve(&p, "/.abwrap-internal", true, false, &r) == -ENOENT);
 
     abw_policy_destroy(&p);
-    char cmd[PATH_MAX + 16];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", base);
-    (void)system(cmd);
+    must(abw_rm_rf(base));
     return 0;
 }

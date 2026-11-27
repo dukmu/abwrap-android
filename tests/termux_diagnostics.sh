@@ -235,6 +235,9 @@ for backend in "${BACKENDS[@]}"; do
     run_case "$backend: python-stdlib" 0 \
         "${pybase[@]}" -- "$PY" "$ROOT/tests/workloads/common_python.py" stdlib
 
+    run_case "$backend: python-exec-same-pid" 0 \
+        "${pybase[@]}" -- "$BASH_BIN" -c 'test -r "$1" && exec "$1" -c "import os; print(os.getcwd())"' _ "$PY"
+
     rm -f "$TD/ro/python-write-test"
     run_case "$backend: python-fs" 0 \
         "${pybase[@]}" -- "$PY" "$ROOT/tests/workloads/common_python.py" fs

@@ -39,7 +39,7 @@ ABW_SYSCALL(SYS_newfstatat, "newfstatat", ABW_ACT_PATH, 1, 0,
 #endif
 #ifdef SYS_statx
 ABW_SYSCALL(SYS_statx, "statx", ABW_ACT_PATH, 1, 0,
-            ABW_PF_FLAGS_ARG(ABW_PF_FOLLOW_FROM_AFLAGS, 2), 0, 0, 0, ABW_POST_NONE)
+            ABW_PF_EMPTY_PATH | ABW_PF_FLAGS_ARG(ABW_PF_FOLLOW_FROM_AFLAGS, 2), 0, 0, 0, ABW_POST_NONE)
 #endif
 #ifdef SYS_statfs
 ABW_SYSCALL(SYS_statfs, "statfs", ABW_ACT_PATH, 0, ABW_DIRFD_CWD, ABW_PF_FOLLOW, 0, 0, 0, ABW_POST_NONE)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import errno
+import json
 import os
 import pathlib
 import shutil
@@ -106,6 +107,24 @@ class AbwrapIntegration(unittest.TestCase):
                     ["/bin/sh", "-c", "printf '%s' \"$ABW_X\""])
         self.assertEqual(cp.returncode, 0, cp.stderr)
         self.assertEqual(cp.stdout, "ok")
+
+    def test_status_descriptors_preserve_long_session_paths(self):
+        parent = self.root.joinpath(*(["directory-" + "x" * 100] * 5), 'quote"slash\\tab\t')
+        with tempfile.TemporaryFile(mode="w+t") as info, tempfile.TemporaryFile(mode="w+t") as status:
+            cp = subprocess.run(
+                [AB, *runtime_binds(), "--state-dir", str(parent),
+                 "--info-fd", str(info.fileno()), "--json-status-fd", str(status.fileno()),
+                 "--", "/bin/true"],
+                pass_fds=(info.fileno(), status.fileno()), capture_output=True, text=True,
+            )
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            info.seek(0)
+            status.seek(0)
+            spawned, exited = map(json.loads, status)
+            summary = json.load(info)
+        self.assertEqual(pathlib.Path(summary["session"]).parent, parent)
+        self.assertEqual(spawned, {"child-pid": summary["child-pid"], "abwrap-session": summary["session"]})
+        self.assertEqual(exited, {"exit-code": 0})
 
     def test_tmpfs_compat_ephemeral_dir(self):
         cp = run_ab(["--tmpfs", "/tmp"], ["/bin/sh", "-c", "echo x >/tmp/a && cat /tmp/a"])

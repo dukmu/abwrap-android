@@ -106,41 +106,50 @@ static void close_unpreserved_fds(const abw_options_t *o, int mode_fd) {
 /* --info-fd / --json-status-fd                                         */
 /* ------------------------------------------------------------------ */
 
-static void write_fd_str(int fd, const char *s) {
-    if (fd < 0) return;
-    size_t len = strlen(s);
-    const char *p = s;
+static int write_fd_all(int fd, const char *data, size_t len) {
     while (len > 0) {
-        ssize_t n = write(fd, p, len);
+        ssize_t n = write(fd, data, len);
         if (n < 0) {
             if (errno == EINTR) continue;
-            break;
+            return -errno;
         }
-        p += n;
+        if (n == 0) return -EIO;
+        data += n;
         len -= (size_t)n;
     }
+    return 0;
 }
 
-static void emit_info_fd(const abw_options_t *o, pid_t child, const char *session) {
-    char buf[PATH_MAX + 128];
-    snprintf(buf, sizeof(buf), "{\"child-pid\": %d, \"session\": \"%s\"}\n", (int)child, session);
-    write_fd_str(o->info_fd, buf);
-}
-
-/* bwrap writes one JSON object per line ("JSON lines"): a child-pid object
- * after spawn and an exit-code object at the end. Extra members are allowed,
- * so the same shape is used here with the session directory added. */
-static void emit_status_spawned(const abw_options_t *o, pid_t child, const char *session) {
-    char buf[512];
-    snprintf(buf, sizeof(buf),
-             "{\"child-pid\": %d, \"abwrap-session\": \"%s\"}\n", (int)child, session);
-    write_fd_str(o->json_status_fd, buf);
+static void emit_child_info(int fd, const char *key, pid_t child, const char *session) {
+    if (fd < 0) return;
+    char buf[6 * PATH_MAX + 128];
+    int prefix = snprintf(buf, 128, "{\"child-pid\": %d, \"%s\": \"", (int)child, key);
+    if (prefix < 0 || prefix >= 128 || strnlen(session, PATH_MAX) == PATH_MAX) return;
+    char *out = buf + prefix;
+    const char hex[] = "0123456789abcdef";
+    for (const unsigned char *p = (const unsigned char *)session; *p; ++p) {
+        if (*p == '"' || *p == '\\') {
+            *out++ = '\\';
+            *out++ = (char)*p;
+        } else if (*p < 0x20) {
+            memcpy(out, "\\u00", 4);
+            out += 4;
+            *out++ = hex[*p >> 4];
+            *out++ = hex[*p & 0xf];
+        } else {
+            *out++ = (char)*p;
+        }
+    }
+    memcpy(out, "\"}\n", 3);
+    (void)write_fd_all(fd, buf, (size_t)(out - buf) + 3);
 }
 
 static void emit_status_exit(const abw_options_t *o, int status) {
+    if (o->json_status_fd < 0) return;
     char buf[128];
-    snprintf(buf, sizeof(buf), "{\"exit-code\": %d}\n", status);
-    write_fd_str(o->json_status_fd, buf);
+    int n = snprintf(buf, sizeof(buf), "{\"exit-code\": %d}\n", status);
+    if (n > 0 && (size_t)n < sizeof(buf))
+        (void)write_fd_all(o->json_status_fd, buf, (size_t)n);
 }
 
 /* ------------------------------------------------------------------ */
@@ -274,9 +283,7 @@ int main(int argc, char **argv) {
         if (chdir(cwd_res.host_path) != 0) _exit(126);
         abw_options_apply_env(&opt);
 
-        if (ptrace(PTRACE_TRACEME, 0, 0, 0) != 0) {
-            char c = 'E'; (void)write(mode_pipe[1], &c, 1); _exit(125);
-        }
+        if (ptrace(PTRACE_TRACEME, 0, 0, 0) != 0) _exit(125);
         wait_block_fd(opt.block_fd);
         /* Close inherited descriptors before installing SECCOMP_RET_TRACE:
          * opendir("/proc/self/fd") itself performs filesystem syscalls. */
@@ -286,14 +293,13 @@ int main(int argc, char **argv) {
         if (selected == ABW_BACKEND_AUTO || selected == ABW_BACKEND_SECCOMP_TRACE) {
             int frc = abw_install_trace_filter();
             if (frc == 0) selected = ABW_BACKEND_SECCOMP_TRACE;
-            else if (opt.backend == ABW_BACKEND_SECCOMP_TRACE) {
-                char c = 'E'; (void)write(mode_pipe[1], &c, 1); _exit(125);
-            } else {
+            else if (opt.backend == ABW_BACKEND_SECCOMP_TRACE) _exit(125);
+            else {
                 selected = ABW_BACKEND_PTRACE;
             }
         }
         char c = selected == ABW_BACKEND_SECCOMP_TRACE ? 'S' : 'P';
-        (void)write(mode_pipe[1], &c, 1);
+        if (write_fd_all(mode_pipe[1], &c, 1) != 0) _exit(125);
         close(mode_pipe[1]);
         raise(SIGSTOP);
         execve(vexec, child_argv, environ);
@@ -302,9 +308,12 @@ int main(int argc, char **argv) {
 
     close(mode_pipe[1]);
     char mode = 0;
-    ssize_t nr = read(mode_pipe[0], &mode, 1);
+    ssize_t nr;
+    do {
+        nr = read(mode_pipe[0], &mode, 1);
+    } while (nr < 0 && errno == EINTR);
     close(mode_pipe[0]);
-    if (nr != 1 || mode == 'E') {
+    if (nr != 1 || (mode != 'S' && mode != 'P')) {
         kill(child, SIGKILL);
         waitpid(child, NULL, 0);
         abw_die("sandbox backend initialization failed (ptrace/seccomp blocked by kernel or SELinux)");
@@ -321,8 +330,8 @@ int main(int argc, char **argv) {
              selected == ABW_BACKEND_SECCOMP_TRACE ? "seccomp-trace" : "ptrace",
              policy.session_root, abw_log_path() ? abw_log_path() : "(none)");
 
-    emit_info_fd(&opt, child, policy.session_root);
-    emit_status_spawned(&opt, child, policy.session_root);
+    emit_child_info(opt.info_fd, "session", child, policy.session_root);
+    emit_child_info(opt.json_status_fd, "abwrap-session", child, policy.session_root);
 
     abw_trace_config_t cfg = {.policy = &policy, .backend = selected, .verbose = opt.verbose};
     int status = abw_trace_loop(child, &cfg);

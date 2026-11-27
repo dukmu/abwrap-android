@@ -348,25 +348,12 @@ static int virtual_base_for_dirfd(pid_t pid, int dirfd, const abw_policy_t *poli
     return pr > 0 ? 0 : (pr < 0 ? pr : rc);
 }
 
-/* Resolve the tracee's pathname argument to a virtual path. When `raw_out` is
- * given it also receives the exact bytes the kernel would see, which is what an
- * identity rewrite must be compared against (normalising away "..", "//" or a
- * trailing "/." changes the string and can point at a path that does not exist
- * on the host). */
-static int remote_virtual_path(pid_t pid, uintptr_t ptr, int dirfd,
-                               const abw_policy_t *policy, char out[PATH_MAX],
-                               char raw_out[PATH_MAX]) {
-    char raw[PATH_MAX];
-    int rc = abw_remote_read_string(pid, ptr, raw);
-    if (rc != 0) return rc;
-    if (raw_out) {
-        size_t n = strlen(raw);
-        if (n >= PATH_MAX) return -ENAMETOOLONG;
-        memcpy(raw_out, raw, n + 1);
-    }
+static int virtual_path_from_arg(pid_t pid, int dirfd, const char *raw,
+                                 const abw_policy_t *policy, char out[PATH_MAX]) {
     if (raw[0] == '/') return abw_path_normalize(raw, out);
+    if (!raw[0]) return -ENOENT;
     char base[PATH_MAX];
-    rc = virtual_base_for_dirfd(pid, dirfd, policy, base);
+    int rc = virtual_base_for_dirfd(pid, dirfd, policy, base);
     if (rc != 0) return rc;
     return abw_virtual_abspath(base, raw, out);
 }
@@ -386,14 +373,23 @@ static int write_scratch_path(pid_t pid, abw_regs_t *regs, int arg_index, int sl
 /* write_scratch_path() only changes a register through this wrapper, so keep
  * the dirty bookkeeping next to the single call site. */
 
+static int fd_mode(pid_t pid, int fd, const abw_policy_t *policy, abw_mode_t *mode);
+
 static int rewrite_path(pid_t pid, abw_regs_t *regs, int arg_index, int dirfd,
                         bool follow_final, bool allow_missing_final,
-                        bool require_write, bool protect_mountpoint,
+                        bool require_write, bool protect_mountpoint, bool allow_empty,
                         const abw_policy_t *policy, int slot,
                         abw_resolved_path_t *resolved_out, bool *dirty) {
     char vpath[PATH_MAX], raw_path[PATH_MAX];
-    int rc = remote_virtual_path(pid, (uintptr_t)regs_arg(regs, arg_index), dirfd, policy,
-                                 vpath, raw_path);
+    uintptr_t ptr = (uintptr_t)regs_arg(regs, arg_index);
+    int rc = ptr == 0 && allow_empty ? 0 : abw_remote_read_string(pid, ptr, raw_path);
+    if (rc != 0) return rc;
+    if (allow_empty && (ptr == 0 || raw_path[0] == '\0')) {
+        abw_mode_t mode = ABW_MODE_RO;
+        rc = fd_mode(pid, dirfd, policy, &mode);
+        return rc == 0 && require_write && mode != ABW_MODE_RW ? -EROFS : rc;
+    }
+    rc = virtual_path_from_arg(pid, dirfd, raw_path, policy, vpath);
     if (rc != 0) return rc;
     if (protect_mountpoint && abw_policy_is_mountpoint(policy, vpath)) return -EBUSY;
     abw_resolved_path_t resolved;
@@ -430,8 +426,15 @@ static int rewrite_path(pid_t pid, abw_regs_t *regs, int arg_index, int dirfd,
 
 static int fd_mode(pid_t pid, int fd, const abw_policy_t *policy, abw_mode_t *mode) {
     char host[PATH_MAX], virt[PATH_MAX];
-    int rc = proc_link(pid, "fd", fd, host);
+    int rc = fd == AT_FDCWD ? proc_link(pid, "cwd", -1, host) : proc_link(pid, "fd", fd, host);
     if (rc != 0) return rc;
+
+    /* Pipes and generated proc files can be queried on the open fd without
+     * exposing their backing path or allowing filesystem mutations. */
+    if (host[0] != '/' || abw_procfs_is_snapshot(policy, host)) {
+        *mode = ABW_MODE_RO;
+        return 0;
+    }
 
     /* A proc-backed fd is read-only, with one exception: a descriptor that was
      * deliberately reopened from an explicitly writable sandbox object keeps
@@ -471,7 +474,7 @@ static int rewrite_open_path(pid_t pid, abw_regs_t *regs, int arg_index, int dir
                              bool *dirty) {
     abw_resolved_path_t resolved;
     int rc = rewrite_path(pid, regs, arg_index, dirfd, follow_final, allow_missing_final,
-                          false, false, policy, slot, &resolved, dirty);
+                          false, false, false, policy, slot, &resolved, dirty);
     if (rc != 0) return rc;
     if (open_write_intent(flags) && resolved.mode != ABW_MODE_RW &&
         !ro_mount_allows_special_open(resolved.host_path))
@@ -490,8 +493,10 @@ static int emulate_proc_readlink(pid_t pid, abw_regs_t *r, trace_state_t *st,
                                  int path_arg, int dirfd, int buf_arg, int size_arg,
                                  const abw_policy_t *policy) {
     char vpath[PATH_MAX], text[PATH_MAX];
-    int rc = remote_virtual_path(pid, (uintptr_t)regs_arg(r, path_arg), dirfd, policy,
-                                 vpath, NULL);
+    char raw_path[PATH_MAX];
+    int rc = abw_remote_read_string(pid, (uintptr_t)regs_arg(r, path_arg), raw_path);
+    if (rc != 0) return rc;
+    rc = virtual_path_from_arg(pid, dirfd, raw_path, policy, vpath);
     if (rc != 0) return rc;
     size_t text_len = 0;
     rc = abw_procfs_readlink(policy, pid, vpath, traced_pid_visible, NULL, text, &text_len);
@@ -537,21 +542,13 @@ static int handle_path_row(pid_t pid, abw_regs_t *r,
     bool protect_mp = (path_flags & ABW_PF_PROTECT_MOUNTPOINT) != 0;
     int dirfd = dirfd_arg < 0 ? AT_FDCWD : (int)regs_arg(r, dirfd_arg);
 
-    /* AT_EMPTY_PATH is only reachable from these syscalls when the pathname
-     * pointer is NULL, and that case is a capability the tracee already holds:
-     * only the fd's mode needs checking. Testing for the empty-string form
-     * would cost a tracee memory read on every newfstatat, which is hot enough
-     * for that to be measurable. */
-    if ((path_flags & ABW_PF_EMPTY_PATH) && regs_arg(r, path_arg) == 0) {
-        abw_mode_t m = ABW_MODE_RO;
-        int frc = fd_mode(pid, dirfd, policy, &m);
-        if (frc != 0) return frc;
-        if (require_write && m != ABW_MODE_RW) return -EROFS;
-        return 0;
-    }
+    /* glibc uses an empty string for fstat; newer kernels also accept NULL.
+     * Reuse the existing pathname read and check the capability on the fd. */
+    bool allow_empty = (path_flags & ABW_PF_EMPTY_PATH) &&
+                       (regs_arg(r, abw_syscall_flags_arg(path_flags)) & AT_EMPTY_PATH);
 
     return rewrite_path(pid, r, path_arg, dirfd, follow_final, allow_missing,
-                        require_write, protect_mp, policy, slot, NULL, dirty);
+                        require_write, protect_mp, allow_empty, policy, slot, NULL, dirty);
 }
 
 /* Whether a cached virtual->host mapping can be invalidated by this syscall.
@@ -955,6 +952,9 @@ int abw_trace_loop(pid_t root_pid, const abw_trace_config_t *cfg) {
         }
 
         if (sig == SIGTRAP && event == PTRACE_EVENT_EXEC) {
+            /* A procfs mem descriptor addresses the old memory map after
+             * execve, even when the PID stays the same. */
+            abw_remote_forget(pid);
             /* In PTRACE_SYSCALL mode the exec event replaces an intermediate
              * stop, but a syscall-exit stop can still follow.  Preserve the
              * entry/exit phase so the next stop is not misclassified as a new

@@ -209,7 +209,7 @@ int abw_policy_chmod(abw_policy_t *p, const char *dst, unsigned perms) {
     char ndst[PATH_MAX];
     int rc = abw_path_normalize(dst, ndst);
     if (rc != 0) return rc;
-    for (size_t i = 0; i < p->rule_count; ++i) {
+    for (size_t i = p->rule_count; i-- > 0;) {
         if (strcmp(p->rules[i].dst, ndst) != 0) continue;
         /* Only synthetic backing belongs to us; a real bind's host object must
          * not be mutated by a sandbox setup option. */
@@ -278,7 +278,7 @@ int abw_policy_remount_ro(abw_policy_t *p, const char *dst) {
     char ndst[PATH_MAX];
     int rc = abw_path_normalize(dst, ndst);
     if (rc != 0) return rc;
-    for (size_t i = 0; i < p->rule_count; ++i) {
+    for (size_t i = p->rule_count; i-- > 0;) {
         if (strcmp(p->rules[i].dst, ndst) != 0) continue;
         p->rules[i].mode = ABW_MODE_RO;
         return 0;
@@ -349,29 +349,43 @@ int abw_policy_add_symlink(abw_policy_t *p, const char *target, const char *dst)
     return copy_path(s->dst, ndst);
 }
 
-static int materialize_mountpoint(abw_policy_t *p, const char *dst) {
+static const abw_rule_t *find_rule(const abw_policy_t *p, const char *vpath, const char **suffix);
+
+static int materialize_mountpoint(abw_policy_t *p, const abw_rule_t *mount) {
+    const char *dst = mount->dst;
     if (!strcmp(dst, "/")) return 0;
+    char parent[PATH_MAX];
+    int rc = copy_path(parent, dst);
+    if (rc != 0) return rc;
+    char *name = strrchr(parent, '/');
+    char leaf[PATH_MAX];
+    rc = copy_path(leaf, name + 1);
+    if (rc != 0) return rc;
+    if (name == parent) name[1] = '\0';
+    else *name = '\0';
+
+    /* Only the backing for a synthetic mount belongs to the supervisor.
+     * An overlay can replace the implicit root or any synthetic parent. */
+    const char *suffix = NULL;
+    const abw_rule_t *cover = find_rule(p, parent, &suffix);
+    if (!cover || !cover->synthetic || cover->is_file) return 0;
+    char host_parent[PATH_MAX];
+    rc = abw_join_path(cover->src, suffix ? suffix : "", host_parent, sizeof(host_parent));
+    if (rc != 0) return rc;
+    if (mount->is_file) return abw_mkdir_p(host_parent, 0700);
     char host[PATH_MAX];
-    const char *rel = dst[0] == '/' ? dst + 1 : dst;
-    int rc = abw_join_path(p->root_host, rel, host, sizeof(host));
+    rc = abw_join_path(host_parent, leaf, host, sizeof(host));
     if (rc != 0) return rc;
     return abw_mkdir_p(host, 0700);
 }
 
 int abw_policy_prepare(abw_policy_t *p) {
+    for (size_t i = 0; i < p->rule_count; ++i) {
+        p->rules[i].shadowed = find_rule(p, p->rules[i].dst, NULL) != &p->rules[i];
+    }
     for (size_t i = 1; i < p->rule_count; ++i) {
-        int rc;
-        if (p->rules[i].is_file) {
-            /* File-backed rules (--file/--bind-data) already exist on disk;
-             * only their mountpoint parent needs to appear in the skeleton. */
-            char parent[PATH_MAX];
-            const char *rel = p->rules[i].dst[0] == '/' ? p->rules[i].dst + 1 : p->rules[i].dst;
-            rc = abw_join_path(p->root_host, rel, parent, sizeof(parent));
-            if (rc != 0) return rc;
-            rc = ensure_parent(parent);
-        } else {
-            rc = materialize_mountpoint(p, p->rules[i].dst);
-        }
+        if (p->rules[i].shadowed) continue;
+        int rc = materialize_mountpoint(p, &p->rules[i]);
         if (rc != 0) return rc;
     }
     for (size_t i = 0; i < p->symlink_count; ++i) {
@@ -685,6 +699,9 @@ static const abw_rule_t *find_rule_by_host(const abw_policy_t *p, const char *ca
     const char *best_suffix = NULL;
     size_t best_len = 0;
     for (size_t i = 0; i < p->rule_count; ++i) {
+        /* Rule zero still backs declared virtual symlinks. Explicit mounts
+         * replaced at the same destination have no visible host mapping. */
+        if (i != 0 && p->rules[i].shadowed) continue;
         const char *s = NULL;
         if (!abw_path_prefix(p->rules[i].src, canon, &s)) continue;
         size_t n = strlen(p->rules[i].src);

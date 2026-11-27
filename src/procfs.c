@@ -157,8 +157,18 @@ static int virtual_from_host(const abw_policy_t *policy, const char *host, char 
     return rc;
 }
 
+static const char PROC_SNAPSHOT_DIR[] = "internal/procgen";
+
+bool abw_procfs_is_snapshot(const abw_policy_t *policy, const char *host_path) {
+    char dir[PATH_MAX];
+    const char *suffix = NULL;
+    return policy->proc_enabled &&
+           abw_join_path(policy->session_root, PROC_SNAPSHOT_DIR, dir, sizeof(dir)) == 0 &&
+           abw_path_prefix(dir, host_path, &suffix) && suffix && *suffix;
+}
+
 static int proc_internal_dir(const abw_policy_t *policy, pid_t pid, char out[PATH_MAX]) {
-    int n = snprintf(out, PATH_MAX, "%s/internal/procgen/%d", policy->session_root, pid);
+    int n = snprintf(out, PATH_MAX, "%s/%s/%d", policy->session_root, PROC_SNAPSHOT_DIR, pid);
     if (n < 0 || n >= PATH_MAX) return -ENAMETOOLONG;
     return abw_mkdir_p(out, 0700);
 }
