@@ -678,7 +678,8 @@ static int handle_entry(pid_t pid, abw_regs_t *r, trace_state_t *st,
             break;
 
         case ABW_ACT_READLINK: {
-            int em = emulate_proc_readlink(pid, r, st, def->path_arg, def->dirfd_arg,
+            int dirfd = def->dirfd_arg < 0 ? AT_FDCWD : (int)regs_arg(r, def->dirfd_arg);
+            int em = emulate_proc_readlink(pid, r, st, def->path_arg, dirfd,
                                            def->path_arg + 1, def->path_arg + 2, policy);
             if (em > 0) rc = 0;
             else if (em < 0) rc = em;
