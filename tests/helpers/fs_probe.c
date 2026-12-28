@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -25,10 +26,40 @@ static int ret_errno(long rc) {
     return errno ? errno : 1;
 }
 
+static int print_link(int dirfd, const char *path) {
+    char target[PATH_MAX];
+    ssize_t n = readlinkat(dirfd, path, target, sizeof(target));
+    if (n < 0) return errno;
+    if ((size_t)n == sizeof(target)) return ENAMETOOLONG;
+    target[n] = '\0';
+    return puts(target) < 0 ? EIO : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 64;
     const char *mode = argv[1];
     const char *path = argc >= 3 ? argv[2] : NULL;
+
+    if (!strcmp(mode, "proc-links")) {
+        int rc = print_link(AT_FDCWD, "/proc/self/root");
+        if (!rc) rc = print_link(AT_FDCWD, "/proc/self/cwd");
+        if (!rc) rc = print_link(AT_FDCWD, "/proc/self/exe");
+        return rc;
+    }
+    if (!strcmp(mode, "proc-maps")) {
+        FILE *maps = fopen("/proc/self/maps", "r");
+        if (!maps) return errno;
+        char line[4096];
+        while (fgets(line, sizeof(line), maps)) {
+            if (fputs(line, stdout) == EOF) {
+                fclose(maps);
+                return EIO;
+            }
+        }
+        int rc = ferror(maps) ? EIO : 0;
+        fclose(maps);
+        return rc;
+    }
 
 #ifdef SYS_setxattr
     if (!strcmp(mode, "setxattr") && path) {

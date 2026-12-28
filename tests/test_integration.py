@@ -207,14 +207,11 @@ class AbwrapIntegration(unittest.TestCase):
 
     def test_proc_self_magic_links_are_virtual(self):
         (self.root / "sub").mkdir()
-        cp = run_ab(["--proc", "/proc", "--bind", str(self.root), "/work", "--chdir", "/work/sub"],
-                    ["/bin/sh", "-c", "readlink /proc/self/root; readlink /proc/self/cwd; readlink /proc/self/exe"])
+        cp = run_ab(["--proc", "/proc", "--bind", str(self.root), "/work",
+                     "--ro-bind", FS_PROBE, "/fs_probe", "--chdir", "/work/sub"],
+                    ["/fs_probe", "proc-links"])
         self.assertEqual(cp.returncode, 0, cp.stderr)
-        lines = cp.stdout.splitlines()
-        self.assertEqual(lines[0], "/")
-        # readlink runs in its own child process but inherits the virtual cwd.
-        self.assertEqual(lines[1], "/work/sub")
-        self.assertTrue(lines[2].startswith("/bin/") or lines[2].startswith("/usr/bin/"), lines[2])
+        self.assertEqual(cp.stdout.splitlines(), ["/", "/work/sub", "/fs_probe"])
 
     def test_proc_root_magic_link_cannot_escape(self):
         cp = run_ab(["--proc", "/proc"], ["/bin/cat", "/proc/self/root/etc/passwd"])
@@ -248,10 +245,10 @@ class AbwrapIntegration(unittest.TestCase):
 
     def test_proc_maps_rewrites_host_paths(self):
         tool = self.root / "tool"
-        shutil.copy2("/bin/cat", tool)
+        shutil.copy2(FS_PROBE, tool)
         tool.chmod(0o755)
         cp = run_ab(["--proc", "/proc", "--ro-bind", str(tool), "/tool"],
-                    ["/tool", "/proc/self/maps"])
+                    ["/tool", "proc-maps"])
         self.assertEqual(cp.returncode, 0, cp.stderr)
         self.assertIn("/tool", cp.stdout)
         self.assertNotIn(str(self.root), cp.stdout)
